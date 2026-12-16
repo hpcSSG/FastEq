@@ -5,16 +5,7 @@ specialized kernels with PyTorch outside timing. Requires FastEq, its
 cuequivariance_torch integration, e3nn and Triton. Other arguments are fixed.
 """
 import argparse, torch, statistics, time, traceback, json
-import sys
-import triton
-
-print(
-    "COMPILER",
-    triton.__file__,
-    triton.runtime.driver.active.get_current_target(),
-    flush=True,
-)
-import fasteq
+from fasteq.triton.fixed_derivatives import input_vjp, so3_linear_16
 
 D = "cuda"
 N = 256
@@ -44,7 +35,7 @@ names = [
 ]
 
 
-def case(i):
+def case(i, params):
     if i <= 4:
         import cuequivariance as q, cuequivariance_torch as t
 
@@ -96,12 +87,14 @@ def case(i):
         # Extract the fixed irrep map once, outside all timing.
         with torch.no_grad():
             matrix = module(torch.eye(64, device=D)).contiguous()
-        return R(N, 64), lambda x: Linear.apply(x, matrix)
+        params.update(matrix=matrix)
+        return R(N, 64), lambda x: so3_linear_16(x, matrix)
     x = R(N, 4, 32)
     if i == 5:
         from fasteq.triton.fused_attention_alpha import fused_attention_alpha
 
         w = R(4, 32)
+        params.update(w=w)
         return x, lambda x: fused_attention_alpha(x, w)
     if i == 6:
         from fasteq.triton.fused_equivariant_dropout import EquivariantDropout
@@ -139,6 +132,7 @@ def case(i):
         from fasteq.triton.fused_gate_act import fused_gate_activation
 
         g = R(N, 32)
+        params.update(g=g)
         a = torch.tensor([0, 0, 0], device=D, dtype=torch.int32)
         from fasteq.triton.fused_gate_act import _FusedGateActivationFn
 
@@ -151,6 +145,7 @@ def case(i):
 
         a = R(16, 4)
         b = a.T.contiguous()
+        params.update(a=a, b=b)
         return x, lambda x: fused_s2_activation(x, a, b)
     if i == 11:
         from fasteq.triton.fused_so3_rotate import fused_gather_merge_radial_rotate
@@ -158,6 +153,7 @@ def case(i):
         e = torch.randint(N, (2, N), device=D)
         w = R(N, 1, 64)
         r = torch.eye(4, device=D).repeat(N, 1, 1)
+        params.update(e=e, w=w, r=r)
         return (
             x,
             lambda x: fused_gather_merge_radial_rotate(
@@ -165,29 +161,6 @@ def case(i):
             ),
         )
     idx = torch.arange(N, device=D) // 8
-    if i in (12, 13):
-        import types, pathlib
-
-        for key in ("graph_softmax", "graph_softmax_index"):
-            mod = "fasteq.triton." + key
-            if mod in sys.modules:
-                continue
-            path = pathlib.Path(fasteq.__file__).parent / "triton" / (key + ".py")
-            code = "".join(
-                line
-                for line in path.read_text().splitlines(True)
-                if not line.startswith("from torch_geometric")
-            )
-            import tempfile
-
-            path = pathlib.Path(tempfile.mkdtemp()) / path.name
-            path.write_text(code)
-            obj = types.ModuleType(mod)
-            obj.__file__ = str(path)
-            obj.__package__ = "fasteq.triton"
-            obj.maybe_num_nodes = lambda index, num_nodes: int(num_nodes)
-            sys.modules[mod] = obj
-            exec(compile(code, str(path), "exec"), vars(obj))
     if i == 12:
         from fasteq.triton.graph_softmax import (
             fused_graph_softmax,
@@ -207,205 +180,14 @@ def case(i):
         from fasteq.triton.so2_m_linear import so2m_linear
 
         w = R(64, 32)
+        params.update(w=w)
         return R(N, 2, 32), lambda x: so2m_linear(x, w)
     from fasteq.triton.spherical_harmonics import SphericalHarmonics
 
     return R(N, 3), SphericalHarmonics([0, 1, 2], True, "component").cuda()
 
 
-import triton.language as tl
-import inspect
-
-
-@triton.jit
-def _norm2(X, V, G, W, H, J, ATT: tl.constexpr, B: tl.constexpr):
-    n = tl.program_id(0)
-    k = tl.arange(0, B)
-    p = n * B + k
-    x = tl.load(X + p)
-    v = tl.load(V + p)
-    # Attention centers each head. Equivariant norm centers scalar channels only.
-    mask = k < 32
-    z = x - tl.where(mask, tl.sum(tl.where(mask, x, 0.0), 0) / 32.0, 0.0)
-    u = v - tl.where(mask, tl.sum(tl.where(mask, v, 0.0), 0) / 32.0, 0.0)
-    if ATT:
-        c = tl.full((B,), 0.03125, tl.float32)
-    else:
-        c = tl.load(W + k // 32) / 32.0
-    r = 1.0 / tl.sqrt(tl.sum(c * z * z, 0) + 1.0e-5)
-    dr = -r * r * r * tl.sum(c * z * u, 0)
-    a = z * r
-    da = u * r + z * dr
-    if ATT:
-        w = tl.load(W + (n % 4) * 32 + k)
-        s = tl.sigmoid(a)
-        t = s * (1.0 - s)
-        d = s + a * t
-        dd = t * (2.0 + a * (1.0 - 2.0 * s))
-        g = tl.load(G + n) * w
-        b = g * d
-        db = g * dd * da
-        tl.store(J + n, tl.sum(w * d * da, 0))
-    else:
-        b = tl.load(G + p)
-        db = tl.full((B,), 0.0, tl.float32)
-        tl.store(J + p, da)
-    # Differentiate the normalization VJP at fixed upstream gradient.
-    q = tl.sum(b * z, 0)
-    dq = tl.sum(b * u + db * z, 0)
-    h = dr * b + r * db - c * (3.0 * r * r * dr * z * q + r * r * r * (u * q + z * dq))
-    h = h - tl.where(mask, tl.sum(tl.where(mask, h, 0.0), 0) / 32.0, 0.0)
-    tl.store(H + p, h)
-
-
-@triton.jit
-def _gate2(X, V, G, W, H, J):
-    p = tl.program_id(0) * 128 + tl.arange(0, 128)
-    x = tl.load(X + p)
-    v = tl.load(V + p)
-    s = tl.sigmoid(x)
-    t = s * (1.0 - s)
-    scalar = p % 128 < 32
-    w = tl.load(W + p // 128 * 32 + p % 32)
-    tl.store(J + p, v * tl.where(scalar, s + x * t, tl.sigmoid(w)))
-    tl.store(
-        H + p,
-        tl.where(scalar, v * tl.load(G + p) * t * (2.0 + x * (1.0 - 2.0 * s)), 0.0),
-    )
-
-
-@triton.jit
-def _grid2(X, V, G, A, B, H, J):
-    n = tl.program_id(0)
-    k = tl.arange(0, 4)
-    l = tl.arange(0, 16)
-    p = n // 32 * 128 + k * 32 + n % 32
-    a = tl.load(A + l[:, None] * 4 + k[None, :])
-    b = tl.load(B + l[:, None] + k[None, :] * 16)
-    z = tl.sum(a * tl.load(X + p)[None, :], 1)
-    u = tl.sum(a * tl.load(V + p)[None, :], 1)
-    g = tl.sum(b * tl.load(G + p)[None, :], 1)
-    s = tl.sigmoid(z)
-    t = s * (1.0 - s)
-    tl.store(H + p, tl.sum(a * (g * u * t * (2.0 + z * (1.0 - 2.0 * s)))[:, None], 0))
-    tl.store(J + p, tl.sum(b * (u * (s + z * t))[:, None], 0))
-
-
-@triton.jit
-def _rotate2(V, E, W, R, J, N: tl.constexpr):
-    n = tl.program_id(0)
-    k = tl.arange(0, 4)
-    c = tl.arange(0, 32)
-    src = tl.load(E + n)
-    dst = tl.load(E + N + n)
-    off = k[:, None] * 32 + c[None, :]
-    u = (
-        tl.load(V + src * 128 + off) * tl.load(W + n * 64 + c)[None, :]
-        + tl.load(V + dst * 128 + off) * tl.load(W + n * 64 + 32 + c)[None, :]
-    )
-    for j in tl.static_range(4):
-        r = tl.load(R + n * 16 + j * 4 + k)
-        tl.store(J + n * 128 + j * 32 + c, tl.sum(r[:, None] * u, 0))
-
-
-@triton.jit
-def _soft2(P, V, G, H, J):
-    # Sorted groups of eight edges, eight heads, both graph layouts.
-    n = tl.program_id(0)
-    off = n // 8 * 64 + tl.arange(0, 8) * 8 + n % 8
-    p = tl.load(P + off)
-    v = tl.load(V + off)
-    g = tl.load(G + off)
-    j = p * (v - tl.sum(p * v, 0))
-    tl.store(J + off, j)
-    tl.store(H + off, j * (g - tl.sum(p * g, 0)) - p * tl.sum(j * g, 0))
-
-
-@triton.jit
-def _linear(X, W, Y, TRANS: tl.constexpr):
-    # ir_mul order: one scalar block and three vector components.
-    pid = tl.program_id(0)
-    k = tl.arange(0, 16)
-    row = pid % 4
-    p = pid * 16 + k
-    base = tl.where(row == 0, 0, 16)
-    if TRANS:
-        mat = tl.load(W + (base + k[None, :]) * 64 + base + k[:, None])
-    else:
-        mat = tl.load(W + (base + k[:, None]) * 64 + base + k[None, :])
-    tl.store(Y + p, tl.sum(tl.load(X + p)[:, None] * mat, 0))
-
-
-class Linear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, w):
-        ctx.save_for_backward(w)
-        out = torch.empty_like(x)
-        _linear[(x.shape[0] * 4,)](x.contiguous(), w, out, False)
-        return out
-
-    @staticmethod
-    def backward(ctx, g):
-        (w,) = ctx.saved_tensors
-        out = torch.empty_like(g.contiguous())
-        _linear[(g.shape[0] * 4,)](g.contiguous(), w, out, True)
-        return out, None
-
-
-class Second(torch.autograd.Function):
-    """VJP derivative for the benchmark's fixed layouts. dx is the original VJP."""
-
-    @staticmethod
-    def forward(ctx, x, up, dx, y, i, f):
-        ctx.save_for_backward(x, up, y)
-        ctx.i = i
-        ctx.args = (
-            inspect.getclosurevars(f).nonlocals
-            if hasattr(f, "__closure__")
-            else {"coeff": f.coefficients}
-        )
-        return dx
-
-    @staticmethod
-    def backward(ctx, v):
-        x, g, y = ctx.saved_tensors
-        i, a = ctx.i, ctx.args
-        x, g, v = x.contiguous(), g.contiguous(), v.contiguous()
-        h = torch.empty_like(x)
-        j = torch.empty_like(g)
-        n = x.shape[0]
-        if i == 4:
-            _linear[(n * 4,)](v, a["matrix"], j, False)
-            return None, j, None, None, None, None
-        if i == 14:
-            from fasteq.triton.so2_m_linear import so2m_linear
-
-            return None, so2m_linear(v, a["w"]), None, None, None, None
-        assert x.dtype == torch.float32 and x.shape[1:] == (
-            (8,) if i in (12, 13) else (4, 32)
-        )
-        if i == 5:
-            _norm2[(n * 4,)](x, v, g, a["w"], h, j, True, 32)
-        elif i == 8:
-            _norm2[(n,)](x, v, g, a["coeff"], h, j, False, 128)
-        elif i == 9:
-            _gate2[(n,)](x, v, g, a["g"], h, j)
-        elif i == 10:
-            _grid2[(n * 32,)](x, v, g, a["a"], a["b"], h, j)
-        elif i == 11:
-            _rotate2[(n,)](v, a["e"], a["w"], a["r"], j, n)
-            h = None  # linear in x, fixed edge weights and rotations
-        elif i in (12, 13):
-            _soft2[(n,)](y.contiguous(), v, g, h, j)
-        else:
-            raise ValueError(i)
-        return h, j, None, None, None, None
-
-
-def reference(i, f, x):
-    import inspect
-
-    a = inspect.getclosurevars(f).nonlocals if hasattr(f, "__closure__") else {}
+def reference(i, f, x, a):
     if i == 4:
         return x @ a["matrix"]
     if i == 14:
@@ -476,7 +258,10 @@ for i, name in enumerate(names, 1):
     row = [name, None, None, None]
     rows.append(row)
     try:
-        x, f = case(i)
+        params = {}
+        x, f = case(i, params)
+        if i == 8:
+            params.update(coeff=f.coefficients)
         x = x.detach().requires_grad_()
         row[1] = timing(lambda: f(x))
         y = f(x)
@@ -484,14 +269,24 @@ for i, name in enumerate(names, 1):
         row[2] = timing(lambda: grad(y, x, y.detach()))
         if i in (4, 5, 8, 9, 10, 11, 12, 13, 14):
 
+            op = {
+                4: "so3_linear",
+                5: "attention",
+                8: "layer_norm",
+                9: "gate_activation",
+                10: "so3_grid",
+                11: "so3_rotate",
+                14: "so2_linear",
+                12: "graph_softmax",
+                13: "graph_softmax",
+            }[i]
+
             def vjp(up):
-                return Second.apply(
-                    x, up, grad(y, x, up.detach()).detach(), y.detach(), i, f
-                )
+                return input_vjp(op, x, y, up, **params)
 
             g = vjp(y)
             if check:
-                z = reference(i, f, x)
+                z = reference(i, f, x, params)
                 torch.testing.assert_close(z, y, rtol=0.001, atol=0.0002)
                 torch.testing.assert_close(
                     grad(z, x, y.detach()),

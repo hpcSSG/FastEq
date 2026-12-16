@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from torch_geometric.utils.num_nodes import maybe_num_nodes
+from .graph_softmax import maybe_num_nodes
 
 from .graph_softmax import _reduce_rescale, reference_graph_softmax
 

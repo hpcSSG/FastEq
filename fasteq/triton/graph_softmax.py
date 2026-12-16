@@ -19,12 +19,17 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from torch_geometric.utils import scatter, segment
-from torch_geometric.utils.num_nodes import maybe_num_nodes
+def maybe_num_nodes(index, num_nodes):
+    if num_nodes is not None:
+        return num_nodes
+    from torch_geometric.utils.num_nodes import maybe_num_nodes as infer
+    return infer(index, num_nodes)
+
 
 
 # Tests are defined before the implementation; run on a CUDA machine.
 def check():
+    from torch_geometric.utils import scatter
     torch.manual_seed(41)
     device = 'cuda'
     for E, N, H in [(0, 5, 8), (73, 17, 3), (7506, 210, 8)]:
@@ -146,6 +151,7 @@ def prepare_graph_softmax(index=None, ptr=None, num_nodes=None):
 def reference_graph_softmax(src, index=None, ptr=None, num_nodes=None, dim=0,
                             exp_rescale=None, eps=1e-16, exp_dropout=0.,
                             softcap=None, training=False):
+    from torch_geometric.utils import scatter, segment
     if softcap is not None:
         src = softcap * torch.tanh(src / softcap)
     if ptr is not None:
