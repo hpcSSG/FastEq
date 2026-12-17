@@ -16,7 +16,7 @@ from .auto_schedule.triton_backend import (
 
 
 @lru_cache(maxsize=32)
-def _modules(columns, dims, block, warps):
+def _modules(columns, dims, block, warps, cuda=False):
     # Cache only layout and code. Never retain a graph or device tensors here.
     args = [
         torch.tensor(col, dtype=torch.int32 if i < 4 else torch.float32, device="cpu")
@@ -36,6 +36,10 @@ def _modules(columns, dims, block, warps):
         profile=False,
         profile_print=False,
     ).schedule()
+    if cuda:
+        from .cwtp_hvp_cuda import build_cuda_hvp
+
+        return build_cuda_hvp(schedule.instructions, dims)
     mixed = load_triton_module_from_source(_emit_mixed(schedule.instructions, dims, block, warps))
     finish = build_triton_uniform1d_bwd_module(
         *args, **opts, backward_mode="fused", block_u=block, num_warps=warps, accumulate=True
@@ -50,8 +54,10 @@ def prepare_cwtp_hvp(
 
     Only for per-edge weights, scalar Y and a single source/destination
     scatter. Rebuild after changing the input, topology or forward result.
-    Use implementation="native" to reuse FastEq CUDA JIT kernels and
+    Use implementation="cuda" (alias "native") or
     implementation="triton" to accumulate both terms into the same outputs.
+    CUDA uses 32 threads per warp and ignores the Triton block setting.
+    Use "native_direct" for the original separate correction.
     This evaluates an HVP, not a graph for third derivatives.
     """
     if block not in (32, 64, 128, 256) or warps not in (1, 2, 4, 8):
@@ -100,15 +106,18 @@ def prepare_cwtp_hvp(
     for col, limit in zip(cols[:4], dims):
         if min(col) < 0 or max(col) >= limit:
             raise ValueError("invalid segment index")
-    if implementation == "triton":
+    if implementation in ("cuda", "native"):
+        cuda_module = _modules(tuple(map(tuple, cols)), dims, None, None, cuda=True)
+        dense = len(set(cols[0])) == iw
+    elif implementation == "triton":
         mixed, finish = _modules(tuple(map(tuple, cols)), dims, block, warps)
-    elif implementation == "native":
+    elif implementation == "native_direct":
         from . import uniform1d_jit as jit
 
         if jit._fasteq_codegen_backend() != "native":
             raise ValueError("native HVP requires FASTEQ_CODEGEN_BACKEND=cuda")
     else:
-        raise ValueError("expected native or triton")
+        raise ValueError("expected cuda, native, native_direct or triton")
     values = tuple(t.detach().contiguous() for t in (w, x, y))
     f = output.detach().contiguous().view(output.size(0), nv, u)
     src, dst = (t.to(torch.int32).contiguous().clone() for t in (src, dst))
@@ -116,7 +125,7 @@ def prepare_cwtp_hvp(
         v.view(v.size(0), n, size) for v, n, size in zip(values, dims, (u, u, 1))
     )
 
-    if implementation == "native":
+    if implementation == "native_direct":
         common = {
             name: meta[name] for name in ("i_list", "j_list", "k_list", "v_list", "coeff_list")
         }
@@ -153,7 +162,14 @@ def prepare_cwtp_hvp(
             a, b, d = (
                 t.contiguous().view_as(v) for t, v in zip((a, b, d), (weights, features, scalars))
             )
-            if implementation == "native":
+            if implementation in ("cuda", "native"):
+                h = torch.zeros_like(f)
+                hw = torch.empty_like(weights) if dense else torch.zeros_like(weights)
+                hx, hy = torch.zeros_like(features), torch.zeros_like(scalars)
+                cuda_module.run(
+                    [weights, features, scalars, f, a, b, d, src, dst, h, hw, hx, hy], warps
+                )
+            elif implementation == "native_direct":
                 # Isolate the algebraic savings with the same CUDA JIT kernels
                 # as autograd. Only the first VJP and graph construction go away.
                 h, hw, hx, hy = jit._run_double_bwd(

@@ -151,3 +151,61 @@ def test_full_cwtp_squared_hvp(u, sparse, block):
     execute(code, mixed, (u + block - 1) // block, edges=3)
     execute(finish, final, 1, edges=3)
     torch.testing.assert_close((hw, hx, hy), expected, atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None, reason="needs CUDA"
+)
+def test_cuda_triton_full_hvp():
+    from fasteq.ops.cwtp_hvp import prepare_cwtp_hvp
+
+    torch.manual_seed(41)
+    # Multi-warp tail, unused weight segment, duplicate paths and shared nodes.
+    u = 67
+    paths = [
+        (0, 1, 0, 0, 0.4),
+        (0, 0, 1, 1, -1.0),
+        (1, 1, 0, 0, 0.7),
+        (1, 0, 1, 0, -0.1),
+        (1, 0, 1, 0, 0.2),
+    ]
+    meta = dict(
+        zip(
+            ("i_list", "j_list", "k_list", "v_list", "coeff_list"),
+            [torch.tensor(c) for c in zip(*paths)],
+        )
+    )
+    meta.update(
+        w_seg_num=3,
+        x_seg_num=2,
+        y_seg_num=2,
+        out_seg_num=2,
+        u_dim=u,
+        size_list=[3 * u, 2 * u, 2, 2 * u],
+    )
+    with torch.cuda.stream(torch.cuda.Stream()):
+        src, dst = torch.tensor([[1, 1, 0], [1, 0, 1]], device="cuda")
+        w, x, y = values = [
+            torch.randn(*shape, device="cuda", requires_grad=True)
+            for shape in [(3, 3 * u), (2, 2 * u), (3, 2)]
+        ]
+        f = torch.zeros(2, 2, u, device="cuda")
+        for i, j, k, v, c in paths:
+            product = w.view(3, 3, u)[:, i] * x.view(2, 2, u)[src, j] * y[:, k, None] * c
+            f[:, v].index_add_(0, dst, product)
+        directions = [torch.randn_like(t) for t in values]
+        first = torch.autograd.grad(f.square().sum() / 2, values, create_graph=True)
+        expected = torch.autograd.grad(first, values, directions)
+        for backend in ("cuda", "triton"):
+            for warps in (1, 4):
+                plan = prepare_cwtp_hvp(
+                    *values,
+                    f.flatten(1),
+                    src,
+                    dst,
+                    meta,
+                    implementation=backend,
+                    block=32 * warps,
+                    warps=warps
+                )
+                torch.testing.assert_close(plan(*directions), expected, atol=3e-5, rtol=3e-5)

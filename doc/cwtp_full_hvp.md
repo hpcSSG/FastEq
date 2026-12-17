@@ -26,7 +26,17 @@ Keep inputs and metadata unchanged while reusing the plan. Rebuild it
 after each new forward. The result is detached. For other objectives or
 higher derivatives use the regular autograd interface.
 
-* `native` reuses the CUDA JIT double backward for T and M, then runs
+* `cuda` (alias `native`) generates two CUDA kernels from the same
+  scheduled paths as the Triton mixed kernel. The first writes T and M,
+  sharing the directional product. The second reads the completed T and
+  adds the correction directly to the three outputs. Both launch on the
+  current PyTorch stream with one thread block per edge. Each warp
+  reduces scalar gradients before atomic addition. Weight offsets use
+  64-bit arithmetic. Set `warps` to control CUDA threads per edge
+  (32 times the warp count). The `block` option is specific to Triton.
+  CUDA requires NVCC and Ninja for PyTorch extension compilation.
+* `native_direct` preserves the original `native` implementation for
+  comparison. It reuses the CUDA JIT double backward for T and M, then runs
   backward for the correction and adds it to M.
 * `triton` (default, 256 channels per tile and 8 warps) generates two kernels. The first shares the directional product
   `a*x + w*b` between T and M. The second accumulates the correction
@@ -45,7 +55,7 @@ PYTHONPATH=. FASTEQ_BACKEND=cpu FASTEQ_CODEGEN_BACKEND=cuda FASTEQ_JIT_TUNE_SIZE
 
 Here FASTEQ_BACKEND=cpu skips loading the package-level CUDA extension.
 The benchmark explicitly creates CUDA tensors and uses CUDA JIT for the
-reference and native cases.
+reference and native_direct cases. The fused CUDA path compiles independently.
 
 The benchmark uses the MACE-OFF23 large interaction layout (215 paths,
 224 channels) with synthetic random edges and inputs. It checks every
@@ -61,15 +71,15 @@ Median milliseconds on a shared GPU with PyTorch 2.7.0+cu128 and Triton
 3.3.0. GPU load varied during the run. Compare methods within a row.
 The Triton columns use block size / warp count.
 
-| Atoms | Edges | CUDA autograd | Native direct | 64 / 2 | 128 / 4 | 256 / 8 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 256 | 13798 | 6.68 | 6.17 | 4.10 | 4.22 | 3.56 |
-| 4096 | 220758 | 132.08 | 122.23 | 77.61 | 80.12 | 67.82 |
-| 8192 | 441515 | 270.40 | 250.50 | 157.70 | 161.93 | 136.53 |
-| 12288 | 662272 | 410.68 | 380.13 | 195.97 | 205.67 | 211.45 |
+| Atoms | Edges | CUDA autograd | Native direct | Fused CUDA (8 warps) | 64 / 2 | 128 / 4 | 256 / 8 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 13798 | 8.35 | 7.56 | 3.55 | 4.76 | 4.81 | 4.15 |
+| 4096 | 220758 | 165.16 | 153.98 | 73.07 | 98.57 | 101.39 | 85.29 |
+| 8192 | 441515 | 341.92 | 316.68 | 146.37 | 198.94 | 203.55 | 171.12 |
+| 12288 | 662272 | 517.70 | 478.79 | 220.26 | 246.28 | 258.07 | 264.81 |
 
-The default Triton plan measured 1.88–1.98x versus CUDA autograd.
-For the largest case, pass `block=64, warps=2` to reproduce the fastest
-configuration (2.10x). Maximum absolute error across all three outputs
-and all configurations was below 1.15e-5. These are operator timings.
+Fused CUDA measured 2.26-2.35x versus CUDA autograd and 1.12-1.17x
+versus the fastest tested Triton configuration at each size. Maximum
+absolute error against CUDA autograd across all three outputs and all
+configurations was below 1.15e-5. These are operator timings.
 They do not predict end-to-end model speedups.

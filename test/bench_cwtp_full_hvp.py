@@ -56,8 +56,10 @@ def run(n, meta, args):
         return torch.autograd.grad(first, values, dirs, retain_graph=True)
 
     cases = {"autograd": baseline}
-    native = prepare_cwtp_hvp(w, x, y, f, src, dst, meta, implementation="native")
+    native = prepare_cwtp_hvp(w, x, y, f, src, dst, meta, implementation="native_direct")
     cases["native_direct"] = lambda: native(*dirs)
+    cuda = prepare_cwtp_hvp(w, x, y, f, src, dst, meta, implementation="cuda")
+    cases["cuda_fused"] = lambda: cuda(*dirs)
     for block, warps in [(64, 2), (128, 4), (256, 8)]:
 
         plan = prepare_cwtp_hvp(w, x, y, f, src, dst, meta, block=block, warps=warps)
