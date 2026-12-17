@@ -323,16 +323,20 @@ class TritonEmitter:
     def emit_uniform1d_bwd_fused(
         self, *, mode: str, use_x_src: bool, use_y_src: bool,
         use_scatter: bool, block_u: int = 32, num_warps: int = 1,
-        exclusive_outputs: bool = True,
+        exclusive_outputs: bool = True, accumulate: bool = False,
     ) -> str:
         """One edge/program; reuse channel-tile state and reduce scalar gy once."""
         scalar_y = mode == 'u,u,,u'
+        if accumulate and not (scalar_y and use_x_src and not use_y_src and use_scatter):
+            raise ValueError("HVP accumulation requires indexed CWTP")
         insts = self.schedule_result.instructions
         gy_indices = sorted({int(inst.args[2]) for inst in insts if inst.op == 'bwd_fma_placed'})
         lines = _triton_source_preamble() + [
             '@triton.jit',
             f'def {self.kernel_name}(w, x, y, grad_out, gw, gx, gy, src_idx, dst_idx, B: tl.constexpr, WB: tl.constexpr, Iw: tl.constexpr, Ix: tl.constexpr, Ky: tl.constexpr, V: tl.constexpr, U: tl.constexpr, BLOCK_U: tl.constexpr, IS_FP64: tl.constexpr):',
-            '    e = tl.program_id(0)',
+            "    e = tl.program_id(0)",
+            "    if WB * Iw * U > 2147483648:",
+            "        e = e.to(tl.int64)",
             '    w_row = 0 if WB == 1 else e',
             '    src = tl.load(src_idx + e)' if use_x_src or use_y_src else '    src = e',
             '    go_row = tl.load(dst_idx + e)' if use_scatter else '    go_row = e',
@@ -372,7 +376,12 @@ class TritonEmitter:
                 if kind == 'gy': continue
                 row,dim = ('w_row','Iw') if kind == 'gw' else ('x_row','Ix')
                 ptr=f'{kind} + ({row} * {dim} + {k}) * U + offs_u'
-                if exclusive_outputs and kind == 'gw':
+                if accumulate and kind == 'gw':
+                    # HW already contains the mixed derivative. The per-edge
+                    # weights have one writer per channel, unlike the nodes.
+                    lines += [f'        prior = tl.load({ptr}, mask=mask_u, other=0.0)',
+                              f'        tl.store({ptr}, prior + {token}, mask=mask_u)']
+                elif exclusive_outputs and kind == 'gw':
                     lines += ['        if WB == 1:',f'            tl.atomic_add({ptr}, {token}, mask=mask_u)',
                               '        else:',f'            tl.store({ptr}, {token}, mask=mask_u)']
                 elif exclusive_outputs and kind == 'gx' and not use_x_src:
@@ -393,10 +402,15 @@ class TritonEmitter:
         lines += ['        src_idx = args[p].contiguous(); p += 1'] if use_x_src or use_y_src else ['        src_idx = w']
         lines += ['        dst_idx = args[p].contiguous(); p += 1'] if use_scatter else ['        dst_idx = w']
         count='int(src_idx.numel())' if use_x_src or use_y_src else ('int(dst_idx.numel())' if use_scatter else 'int(grad_out.size(0))')
+        if accumulate:
+            lines += ['        gw, gx, gy = args[p+1:p+4]',
+                      '        if w.size(0) != src_idx.numel():',
+                      '            raise ValueError("HVP accumulation requires per-edge weights")']
+        else:
+            lines += ['        gw, gx, gy = torch.zeros_like(w), torch.zeros_like(x), torch.zeros_like(y)']
         lines += ['        V = int(args[p])',f'        B = {count}',
                   '        WB, Iw, U = int(w.size(0)), int(w.size(1)), int(w.size(2))',
                   '        Ix, Ky = int(x.size(1)), int(y.size(1))',
-                  '        gw, gx, gy = torch.zeros_like(w), torch.zeros_like(x), torch.zeros_like(y)',
                   f'        {self.kernel_name}[(B,)](w, x, y, grad_out, gw, gx, gy, src_idx, dst_idx, B=B, WB=WB, Iw=Iw, Ix=Ix, Ky=Ky, V=V, U=U, BLOCK_U={int(block_u)}, num_warps={_triton_validate_num_warps(num_warps)}, IS_FP64=(w.dtype == torch.float64))',
                   '        return [gw, gx, gy]']
         return self._append_module_footer(lines)
@@ -883,10 +897,12 @@ def build_triton_uniform1d_bwd_module_source(
     mode: str = "u,u,,u", need_grad_w: bool = True, need_grad_x: bool = True,
     need_grad_y: bool = True, path_semantics: str = "wxy",
     kernel_name: str = "uniform1d_triton_bwd", block_u: int = 128, num_warps: int = 4,
-    backward_mode: str = "split", channel_chunk: Optional[int] = None,
+    backward_mode: str = "split", channel_chunk: Optional[int] = None, accumulate: bool = False,
 ) -> str:
     del iw_dim,ix_dim,ky_dim,v_dim
     ctx=_prepare_uniform1d_bwd_codegen_context(i_list=i_list,j_list=j_list,k_list=k_list,v_list=v_list,coeff_list=coeff_list,input_indices=input_indices,output_indices=output_indices,mode=mode,path_semantics=path_semantics)
+    if accumulate and backward_mode != 'fused':
+        raise ValueError("HVP accumulation requires fused backward")
     if backward_mode not in ('split', 'fused'):
         raise ValueError('backward_mode must be split or fused')
     if backward_mode == 'fused':
@@ -894,7 +910,7 @@ def build_triton_uniform1d_bwd_module_source(
             raise ValueError('fused backward requires all three gradients; use split for partial backward')
         sched=LARSUniform1DBwdScheduler(ctx.bwd_paths,need_grad_w=True,enable_secondary_affinity=False,topk_candidates=128,profile=False,profile_print=False).schedule()
         placed=_triton_place_register_only(sched,schedule_kind='bwd_fused')
-        return TritonEmitter(placed,kernel_name=f'{kernel_name}_u{int(u_dim)}_fused').emit_uniform1d_bwd_fused(mode=mode,use_x_src=ctx.use_x_src,use_y_src=ctx.use_y_src,use_scatter=ctx.use_scatter,block_u=channel_chunk or block_u,num_warps=num_warps)
+        return TritonEmitter(placed,kernel_name=f'{kernel_name}_u{int(u_dim)}_fused').emit_uniform1d_bwd_fused(accumulate=accumulate,mode=mode,use_x_src=ctx.use_x_src,use_y_src=ctx.use_y_src,use_scatter=ctx.use_scatter,block_u=channel_chunk or block_u,num_warps=num_warps)
     schedules: Dict[str,ScheduleResult]={}
     for gkind,needed in (("gw",need_grad_w),("gx",need_grad_x),("gy",need_grad_y)):
         if not needed: continue
