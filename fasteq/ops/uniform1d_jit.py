@@ -1860,6 +1860,7 @@ def _build_bwd_jit_candidates(
     grad_w: bool,
     grad_x: bool,
     grad_y: bool,
+    wave_edge: bool = False,
     use_multiwarp_candidates: Optional[bool] = None,
 ) -> Tuple[str, List[Tuple[str, object]]]:
     """
@@ -1898,6 +1899,8 @@ def _build_bwd_jit_candidates(
         grad_y=grad_y,
         use_multiwarp_candidates=use_multiwarp_candidates,
     )
+    if wave_edge:
+        fast_key = ("wave_edge_v1", fast_key)
     cached_tune_key = _BWD_TUNE_KEY_FAST_CACHE.get(fast_key)
     if cached_tune_key is not None:
         cached_best = _BWD_BEST_CANDIDATE_CACHE.get(cached_tune_key)
@@ -1937,6 +1940,8 @@ def _build_bwd_jit_candidates(
         use_scatter = 0 in output_indices
         layout_tag = f"xsrc{int(use_x_src)}_ysrc{int(use_y_src)}_scatter{int(use_scatter)}"
 
+        if wave_edge:
+            layout_tag += "_edge1"
         tune_key = _make_bwd_module_name(
             P=P,
             u_dim=u_dim,
@@ -2023,6 +2028,13 @@ def _build_bwd_jit_candidates(
 
     print(f"[JIT][BWD] generate {'candidates' if ENABLE_JIT_CANDIDATES else 'base implementation'} for: {tune_key}")
     raw_candidates = _normalize_codegen_candidates(_codegen_candidates())
+    if wave_edge:
+        from .auto_schedule.hip_cwtp_backward import emit
+        columns = [
+            _tensor_to_cpu_list(t) for t in (i_list, j_list, k_list, v_list, coeff_list)
+        ]
+        dims = (iw_dim, ix_dim, ky_dim, v_dim)
+        raw_candidates.append(("wave_edge", emit(columns, dims, u_dim, grad_x)))
     if not raw_candidates:
         raise RuntimeError("backward codegen returned zero candidates")
 
@@ -2863,7 +2875,36 @@ def _run_bwd(
             fused_scatter=fused_scatter,
         )
 
+    # A wave owns an entire edge, so neither W nor Y may be broadcast.
+    # Keep the existing selection policy and ABI for unsupported layouts.
+    wave_edge = False
+    if (
+        torch.version.hip
+        and use_multiwarp_candidates
+        and _get_bwd_tune_params()[0]
+        and _env_flag("FASTEQ_HIP_CWTP_BWD", "1")
+        and 1 in input_indices
+        and 1 < w.size(0) == input_indices[1].numel() <= 2147483647
+        and y.size(0) == w.size(0)
+    ):
+        from .auto_schedule.hip_cwtp_backward import eligible
+
+        props = torch.cuda.get_device_properties(w.device)
+        wave_edge = eligible(
+            mode=mode,
+            dtype=dtype_str,
+            wave=getattr(props, "warp_size", getattr(props, "warpSize", 0)),
+            u=u_dim,
+            dims=(iw_dim, ix_dim, ky_dim, v_dim),
+            paths=len(i_list),
+            grad_w=grad_w,
+            grad_y=grad_y,
+            x_src=True,
+            y_src=2 in input_indices,
+            scatter=0 in output_indices,
+        )
     tune_key, candidates = _build_bwd_jit_candidates(
+        wave_edge=wave_edge,
         i_list=i_list,
         j_list=j_list,
         k_list=k_list,
