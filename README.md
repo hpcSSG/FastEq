@@ -13,7 +13,7 @@ The project combines structure-aware kernel generation with Triton-based operato
 - **Fused GPU execution.** Combine compatible operations to reduce kernel launches and intermediate memory traffic, including activation and gating, graph softmax, and rotation-related data movement.
 - **Second-order derivative operators for training.** Support forward, backward, and double-backward computation for selected operators, enabling model training with force-based losses.
 - **Model integration.** Adapt core operators to the layouts and conventions used in equivariant message-passing networks and transformers.
-- **[FastEq-XL inference](fasteq/xl/README.md).** Fuse tensor products and graph reductions for frozen Prophet, NequIP and Allegro models on CUDA.
+- **[FastEq-XL inference](fasteq/xl/README.md).** Fuse tensor products and graph reductions for frozen MACE, SevenNet, Prophet, NequIP and Allegro models on CUDA.
 - **Hardware-aware optimization.** Tune tiling, scheduling, accumulation, and register/shared-memory placement for each workload and backend.
 
 ## Operator Catalog

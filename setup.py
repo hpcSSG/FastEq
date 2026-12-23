@@ -272,7 +272,14 @@ def main():
         description=config["description"],
         python_requires=">=3.10",
         packages=find_packages(where="."),
-        package_data={"fasteq.cuda": ["*.so"]},
+        package_data={
+            "fasteq.cuda": [
+                "*.so",
+                "src/eqlinear/common/eqlinear_backend_api.h",
+                "src/eqlinear/common/eqlinear_common.h",
+            ],
+            "fasteq.xl.mace.equilinear": ["bridge.cpp", "build_bridge.sh"],
+        },
         include_package_data=True,
         zip_safe=False,
     )
