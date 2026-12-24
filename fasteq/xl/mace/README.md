@@ -51,7 +51,13 @@ the matching model weights.
 ## MP-0 medium and segmented batches
 
 Follow the [MP-0 build instructions](mp0/README.md) for the residual
-whole-module backend and direct Horner renderer. For persistent inference
+whole-module backend and direct Horner renderer. The optional
+[direct CUDA kernels](mp0/README.md#direct-cuda-inference) cover both
+interactions, readout, forces and stress for the FP32 MP-0 medium profile.
+Apply `mp-cuda.patch` after `mp-kokkos.patch` and rebuild XL. Set
+`XL_MP_CUDA=0` to run the optimized Kokkos baseline in the same build.
+
+For persistent inference
 install `msgpack>=1.0.2` in the XL environment. Run
 `python fasteq/xl/mace/engine.py --describe` to check the runtime identity.
 

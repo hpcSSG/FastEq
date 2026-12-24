@@ -20,6 +20,12 @@ directory. Use absolute paths.
 mp="$PWD/fasteq/xl/mace/mp0"
 git -C "$XL_SRC" apply --check "$mp/mp-r1.patch" "$mp/mp-shared.patch"
 git -C "$XL_SRC" apply "$mp/mp-r1.patch" "$mp/mp-shared.patch"
+# Build the P0/P1 baseline first in the patch stack.
+git -C "$XL_SRC" apply --check "$mp/mp-kokkos.patch"
+git -C "$XL_SRC" apply "$mp/mp-kokkos.patch"
+# Direct CUDA inference. Omit the next two commands for a P0/P1-only build.
+git -C "$XL_SRC" apply --check "$mp/mp-cuda.patch"
+git -C "$XL_SRC" apply "$mp/mp-cuda.patch"
 CUDA_HOME=/usr/local/cuda-12.8 bash "$mp/build_native.sh" "$XL_SRC" "$OUT"
 python "$mp/prepare_frontend.py" --output "$OUT/frontend"
 export PYTHONPATH="$OUT/frontend:$OUT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -48,6 +54,82 @@ For a native R1 comparison use `symmetrix.Symmetrix` with
 `execution_pipeline="whole-module"`, `streamed_edges="direct"`,
 `dtype="float32"` and `execution_profile="speed"`. Both calculators
 use the residual and shared radial patches.
+
+## Direct CUDA inference
+
+With `mp-cuda.patch`, the default `XL_MP_CUDA=1` routes the supported
+MP-0 medium FP32 full graph through CUDA kernels on the XL stream. It
+covers segmented geometry, both spherical harmonic plans, R0, M0, H1,
+A1 packing and unpacking, M1, H2, readout, MLP, force and stress reduction.
+The R1 FastEq renderer, cuBLAS and SpheriCart CUDA computation are retained.
+Kokkos still manages the execution space and views. Other models, tiled
+plans, weighted edges and unsupported shapes can use the fallback kernels.
+
+R0 uses 16 lanes per edge and a fixed rounding order for the directional
+norm in the recomputed spherical harmonic gradients. H1 reuses features
+across channels. Stress accumulates all nine components in FP64 and uses
+a second reduction for large edge lists. The force scatter uses FP64 atomics,
+so the last bits of sums can vary between runs.
+
+Set `XL_MP_CUDA=0` to benchmark the P0/P1 implementation below in the same
+extension. Leave `XL_MP_CUDA_SKIP` unset outside operator diagnostics.
+The following regression compares the two paths on the same graph and
+checks for residual Kokkos launches. Use a full graph with the expected
+MP-0 topology and an XL interpreter with PyTorch and CUPTI.
+
+```bash
+python "$mp/check_kokkos.py" /path/to/mp.json /path/to/coo.npz --cuda
+```
+
+## P0/P1 Kokkos baseline
+
+`mp-kokkos.patch` changes the compiled XL extension for this MP-0 profile.
+Rebuild the extension to use it. The R1 renderer, model weights, cutoff,
+EqLinear setting and relaxation parameters are unchanged.
+
+| Environment variable | Default | Alternatives |
+|---|---|---|
+| `XL_R0_FORWARD` | `fused` traverses all four angular orders together | `stock` |
+| `XL_R0_REVERSE` | `auto` times `edge16` and `warp16` | `edge16`, `warp16`, `edge32`, `receiver`, `warp`, `auto_fast` |
+| `XL_M1_REVERSE` | `channel` stages 16 inputs privately before writing gradients | `stock` |
+| `XL_R0_LOG` | `0` | `1` prints the winner and median nanoseconds per edge |
+
+On the eligible full FP32 graph, `warp16` assigns eight groups of 16 lanes
+to each receiver. Each group owns one edge at a time and uses masked shuffles
+to keep the original reduction order. `warp` uses four groups of 32.
+The default probes each candidate three times over six ordinary evaluations
+and synchronizes only the profiling stream during sampling. There is no
+duplicate force evaluation. The thread-local cache keys include device,
+atom count rounded down to a power of two, average degree band (boundaries
+24, 48 and 80) and search mode. New processes tune independently. A cached
+choice is reused on subsequent steps. Explicit evaluator overrides win.
+
+`auto_fast` also considers `edge32`, `receiver` and `warp` over 15 evaluations.
+These can change floating-point reduction order, including during sampling.
+Check the force and stress differences for your inputs, especially when
+forces are large. Log columns follow the order `edge16,warp16,edge32,receiver,warp`.
+Zero entries denote candidates skipped by the default search.
+
+For the previous paths set all three variables before launching the service.
+
+```bash
+export XL_MP_CUDA=0 XL_R0_FORWARD=stock XL_R0_REVERSE=edge16 XL_M1_REVERSE=stock
+```
+
+Run a GPU regression check with an exported model and a prepared COO file.
+The test switches policies inside its own process, checks energies, forces
+and stresses after coordinate perturbations and graph rebinds, and verifies
+the three optimized kernel symbols using the CUDA profiler.
+
+```bash
+python "$mp/check_kokkos.py" /path/to/mp.json /path/to/coo.npz
+```
+
+The input archive contains positions `x[N,3]`, cells `h[B,3,3]`, atomic
+numbers `z[N]`, and a flat integer `raw` array with all receiver indices,
+all sender indices, then the flattened `[E,3]` periodic shifts. Include
+`sizes[B]` for a multi-crystal graph. Use the existing MP-0 medium profile
+with PyTorch and CUPTI in the XL interpreter.
 
 ## Implementation and checks
 
