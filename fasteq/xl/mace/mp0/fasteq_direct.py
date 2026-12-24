@@ -7,6 +7,7 @@ out of the isolated inference process.
 """
 
 import hashlib
+import os
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -15,6 +16,8 @@ import re
 REV = "4ac2b55e4c6165bbcc7d68d20b0d4b50fa2d183c"
 NATIVE_SHA = "98aca97cf5e5a6d1a0006b9fdcd4670bc8ccf64f5220b8614260c6f0c138aa24"
 HORNER_SHA = "9456cbdb45c326a692c250bf7f304dfeec9e72e205a03c99315ccfa9f693b9a4"
+
+TILED_SHA = "69e1d6b2dc8d1558b0a40bb45962678782c0e9bf5e644c125d36b7af68a6cb4f"
 
 # Positions in the direct renderer's accumulation order. The input digest
 # guards both permutations and all register lifetimes.
@@ -320,6 +323,87 @@ def render(src, mode="horner"):
     return result
 
 
+def tile_source(src):
+    """Prepare 32 edges per CTA and defer force reduction to the end of each tile.
+
+    Reuse the validated channel math. The receiver adjoints, accumulation order
+    within one source, and the original four-warp reduction tree are unchanged.
+    """
+    require(digest(src.encode()) == HORNER_SHA, "expected validated Horner module")
+    start = src.index('void symmetrix_factorized_reverse_fused_v2(')
+    end = src.index('\nextern "C"',start)
+    b = src[start:end]
+    a = b.index('    __shared__ Scalar force_x_partials')
+    tail = b.index('    const std::int32_t lane')
+    pre = b[:a]+'''    // One lane prepares each edge. Stride 49 avoids bank conflicts.
+    constexpr int Tile = 32;
+    __shared__ Scalar force[3][4][Tile];
+    __shared__ Scalar gradients[Tile][49];
+    __shared__ int edges[Tile], receivers[Tile], types[Tile], intervals[Tile];
+    __shared__ float alpha[Tile], unit[3][Tile];
+'''+b[tail:b.index('        for (std::int32_t scheduled = first_scheduled;')]
+    setup = b[b.index('            const std::int32_t edge = source_args.source_edges[scheduled];'):b.index('            const Scalar* edge_gradients;')]
+    setup = setup[:setup.index('            const std::size_t edge_offset')]+setup[setup.index('            const Scalar x_over_r'):]
+    body = b[b.index('            Scalar local_force_x ='):b.index('            if (lane == 0) {')]
+    prefix = '''
+        for (int origin = first_scheduled; origin < scheduled_end; ) {
+            const int count = scheduled_end-origin < Tile ? scheduled_end-origin : Tile;
+            const int slot=threadIdx.x;
+            if (slot < count) {
+                const int scheduled=origin+slot;
+'''
+    middle = '''
+                edges[slot]=edge;
+                receivers[slot]=edge_active ? receiver : -1;
+                types[slot]=edge_type;
+                intervals[slot]=point.interval;
+                alpha[slot]=point.x;
+                unit[0][slot]=x_over_r; unit[1][slot]=y_over_r; unit[2][slot]=z_over_r;
+                if (!harmonics_gradients && edge_active)
+                    direct_harmonic_gradients(edge_args.xyz,edge_args.coordinate_scalar_size,
+                        edge_args.coordinates_are_unit,coordinate_offset,
+                        edge_args.radius[edge],gradients[slot]);
+            }
+            __syncthreads();
+            // Each channel still visits edges in the original order.
+            #pragma unroll 1
+            for (int j_edge=0; j_edge<count; ++j_edge) {
+                const int receiver=receivers[j_edge];
+                const bool edge_active=receiver>=0;
+                const int edge_type=types[j_edge];
+                const EvaluationPoint point{intervals[j_edge],alpha[j_edge],0,0};
+                const std::size_t edge_offset=static_cast<std::size_t>(edges[j_edge])*16;
+                const Scalar* edge_gradients=harmonics_gradients ?
+                    harmonics_gradients+3*edge_offset : gradients[j_edge];
+                const float x_over_r=unit[0][j_edge],y_over_r=unit[1][j_edge],z_over_r=unit[2][j_edge];
+'''
+    post = '''
+                if (lane==0) {
+                    force[0][subgroup][j_edge]=local_force_x;
+                    force[1][subgroup][j_edge]=local_force_y;
+                    force[2][subgroup][j_edge]=local_force_z;
+                }
+            }
+            __syncthreads();
+            if (slot<count) {
+                const std::size_t off=static_cast<std::size_t>(edges[slot])*3;
+                #pragma unroll
+                for (int k=0;k<3;++k) {
+                    const float sum=(force[k][0][slot]+force[k][2][slot])
+                                   +(force[k][1][slot]+force[k][3][slot]);
+                    edge_args.directed_forces[off+k]-=static_cast<double>(sum);
+                }
+            }
+            __syncthreads();
+            origin+=count;
+        }
+'''
+    rest = b[b.index("        source_adjoint[base]+=accum0;"):]
+    result = src[:start] + pre + prefix + setup + middle + body + post + rest + src[end:]
+    require(digest(result.encode()) == TILED_SHA, "unvalidated tiled reverse module")
+    return result
+
+
 def customize(instance, attempt, plan):
     mode = getattr(instance, "fasteq_r1_mode", None)
     if mode is None:
@@ -335,6 +419,10 @@ def customize(instance, attempt, plan):
         "only non-alchemical MP residual inference is supported",
     )
     source = render(attempt.source, mode)
+    width = os.environ.get("XL_R1_TILE", "0")
+    require(width in ("0", "32"), "XL_R1_TILE must be 0 or 32")
+    if width == "32":
+        source = tile_source(source)
     identity = dict(
         backend="fasteq.xl.mace.direct",
         git=REV,

@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 def _load(name):
@@ -28,6 +29,8 @@ class TestDirect(unittest.TestCase):
             self.assertEqual(sorted(order), list(range(86)))
 
     def test_only_pinned_native_module_is_admitted(self):
+        with self.assertRaisesRegex(ValueError, "validated Horner"):
+            renderer.tile_source("unverified input")
         with self.assertRaisesRegex(ValueError, "direct module"):
             renderer.render("unrecognized")
         with self.assertRaisesRegex(ValueError, "unsupported R1 mode"):
@@ -72,10 +75,20 @@ class TestDirect(unittest.TestCase):
                                evaluator=SimpleNamespace(first_interaction_residual=True))
         attempt = Attempt(Path(NATIVE).read_text(), {"build": {"target": "sm90"}})
         plan = SimpleNamespace(backend="cuda", normalized_target=90)
-        new = renderer.customize(calc, attempt, plan)
+        with patch.dict(os.environ, XL_R1_TILE="0"):
+            new = renderer.customize(calc, attempt, plan)
         self.assertEqual(renderer.digest(new.source.encode()), renderer.HORNER_SHA)
         self.assertEqual(new.arguments["build"]["fasteq_r1"]["source_sha"], renderer.HORNER_SHA)
         self.assertNotIn("fasteq_r1", attempt.arguments["build"])
+        with patch.dict(os.environ, XL_R1_TILE="32"):
+            tiled = renderer.customize(calc, attempt, plan)
+        self.assertIn("constexpr int Tile = 32;", tiled.source)
+        self.assertEqual(renderer.digest(tiled.source.encode()), renderer.TILED_SHA)
+        self.assertEqual(tiled.arguments["build"]["fasteq_r1"]["source_sha"], renderer.TILED_SHA)
+        self.assertNotEqual(tiled.arguments, new.arguments)
+        with patch.dict(os.environ, XL_R1_TILE="33"):
+            with self.assertRaisesRegex(ValueError, "XL_R1_TILE"):
+                renderer.customize(calc, attempt, plan)
 
 
 if __name__ == "__main__":

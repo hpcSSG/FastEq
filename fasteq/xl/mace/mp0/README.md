@@ -26,6 +26,9 @@ git -C "$XL_SRC" apply "$mp/mp-kokkos.patch"
 # Direct CUDA inference. Omit the next two commands for a P0/P1-only build.
 git -C "$XL_SRC" apply --check "$mp/mp-cuda.patch"
 git -C "$XL_SRC" apply "$mp/mp-cuda.patch"
+# Optional A1 GEMM with direct reads and writes on the MP-0 activation layout.
+git -C "$XL_SRC" apply --check "$mp/mp-a1.patch"
+git -C "$XL_SRC" apply "$mp/mp-a1.patch"
 CUDA_HOME=/usr/local/cuda-12.8 bash "$mp/build_native.sh" "$XL_SRC" "$OUT"
 python "$mp/prepare_frontend.py" --output "$OUT/frontend"
 export PYTHONPATH="$OUT/frontend:$OUT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -130,6 +133,37 @@ numbers `z[N]`, and a flat integer `raw` array with all receiver indices,
 all sender indices, then the flattened `[E,3]` periodic shifts. Include
 `sizes[B]` for a multi-crystal graph. Use the existing MP-0 medium profile
 with PyTorch and CUPTI in the XL interpreter.
+
+## Tiled reverse and direct A1
+
+For the FP32 MP-0 medium direct CUDA profile on H100, set these variables
+before constructing the calculator or starting the RelaxOS pool.
+
+```bash
+export XL_MP_CUDA=1 XL_R1_TILE=32 XL_A1_FUSED=1
+```
+
+The original CUDA profile is available with `XL_R1_TILE=0 XL_A1_FUSED=0`.
+Both options default to zero. Keep separate RelaxOS profile directories
+when benchmarking them. The R1 module hash changes with the tile setting
+and is checked on load. Build the A1 patch into the backend before
+enabling the GEMM option. The frontend handles the R1 option.
+
+* R1 processes up to 32 scheduled edges for one source at a time. Each
+  participating lane computes one harmonic gradient, then all 128 channels
+  visit the edges in the original order. Four warp partials per component
+  are reduced in the original order at the end of each tile. Inactive edges,
+  short final tiles and supplied gradients use the same source schedule.
+* A1 uses the node pitch as the matrix leading dimension and the angular
+  components as the batch. Each output component has disjoint storage.
+  FP32 cuBLAS reads and writes the original tensors, avoiding flattening
+  copies in both directions. The existing small-node path has no such
+  copies and retains its own accumulation order. Value 2 is a diagnostic
+  alternative that issues separate per-component GEMMs.
+
+For an end-to-end comparison retain energy, forces and stress, the same
+graph policy, and the same input order. The original and tiled R1
+implementations must be loaded in separate calculator instances.
 
 ## Implementation and checks
 

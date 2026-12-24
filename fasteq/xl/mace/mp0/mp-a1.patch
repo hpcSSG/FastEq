@@ -1,0 +1,141 @@
+diff --git a/libsymmetrix/source/mace_kokkos_second_interaction.cpp b/libsymmetrix/source/mace_kokkos_second_interaction.cpp
+--- a/libsymmetrix/source/mace_kokkos_second_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_second_interaction.cpp
+@@ -365,6 +365,23 @@
+     // A1 block the fallback writes, so the retained second-interaction state is
+     // produced identically.
+     if (admits_batched_a1_blas()) {
++#if defined(__CUDACC__)
++        if constexpr (std::is_same_v<Precision,float>) {
++            std::size_t direct_launches = 0;
++            // The original small-node GEMM has no staging and uses a
++            // different reduction order. Only replace the flattened path.
++            if (admits_flattened_a1_blas(num_nodes)
++                && xl_cuda::try_a1_direct_gemm<false>(
++                    *factorized_blas_context, factorized_execution_space.cuda_stream(),
++                    num_nodes, l_max, num_channels, has_field_coupling,
++                    Phi1, A1_weights, A1, direct_launches)) {
++                batched_a1_blas_launches += direct_launches;
++                if (completion_fence)
++                    factorized_execution_space.fence("A1 direct GEMM completion");
++                return;
++            }
++        }
++#endif
+         if (admits_flattened_a1_blas(num_nodes)) {
+             // Node-tile flattening, the shape the per-matrix batched call
+             // cannot pack: each tile's (2l+1) rows for every node are gathered
+@@ -1176,6 +1193,23 @@
+     // batch.  It writes dPhi1 in place, which is the retained buffer the
+     // adjoint-reuse bundle expects.
+     if (admits_batched_a1_blas()) {
++#if defined(__CUDACC__)
++        if constexpr (std::is_same_v<Precision,float>) {
++            std::size_t direct_launches = 0;
++            // The original small-node GEMM has no staging and uses a
++            // different reduction order. Only replace the flattened path.
++            if (admits_flattened_a1_blas(num_nodes)
++                && xl_cuda::try_a1_direct_gemm<true>(
++                    *factorized_blas_context, factorized_execution_space.cuda_stream(),
++                    num_nodes, l_max, num_channels, has_field_coupling,
++                    output_adjoint, A1_weights_trans, dPhi1, direct_launches)) {
++                batched_a1_blas_launches += direct_launches;
++                if (completion_fence)
++                    factorized_execution_space.fence("A1 direct GEMM completion");
++                return;
++            }
++        }
++#endif
+         if (admits_flattened_a1_blas(num_nodes)) {
+             // The same node-tile flattening for the reverse contraction: the
+             // tile's dA1 rows for every node are gathered into one contiguous
+diff --git a/libsymmetrix/source/xl_cuda_second.cuh b/libsymmetrix/source/xl_cuda_second.cuh
+--- a/libsymmetrix/source/xl_cuda_second.cuh
++++ b/libsymmetrix/source/xl_cuda_second.cuh
+@@ -8,6 +8,86 @@
+ #include <type_traits>
+ 
+ namespace xl_cuda {
++
++#if defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
++// Fuse layout conversion into GEMM by exchanging the row and batch axes.
++// For a fixed l the row-major storage is
++//    X[node * pitch_x + m * K + k], W[k * N + n],
++//    Y[node * pitch_y + m * N + n], 0 <= m < 2*l+1.
++// Evaluate Y^T = W^T X^T with nodes as columns, m as the batch, and
++// the original node pitches as LDs. Each m writes disjoint entries,
++// even though the bounding intervals of the matrices interleave.
++// No temporary flat buffer and no auxiliary pointer-array transfers.
++template<bool Reverse, class Input, class Weights, class Output>
++inline bool try_a1_direct_gemm(FactorizedBlasContext& blas, cudaStream_t stream,
++        int nodes, int lmax, int channels, bool field,
++        const Input& x, const Weights& weights, const Output& y,
++        std::size_t& launches) {
++    const char* flag = std::getenv("XL_A1_FUSED");
++    if (!flag || !enabled("a1") || field || nodes < 1
++            || lmax != 3 || channels != 128) return false;
++    const std::string_view mode(flag);
++    if (mode != "1" && mode != "2") return false;
++    // Restrict to the exact dense MP shape before issuing any write.
++    constexpr int phi_columns = 40 * 128, a_columns = 16 * 128;
++    constexpr int pitch_x = Reverse ? a_columns : phi_columns;
++    constexpr int pitch_y = Reverse ? phi_columns : a_columns;
++    if (x.extent_int(0) < nodes || y.extent_int(0) < nodes
++            || x.extent_int(1) != pitch_x/128 || y.extent_int(1) != pitch_y/128
++            || x.extent_int(2) != 128 || y.extent_int(2) != 128
++            || x.stride(0) != pitch_x || y.stride(0) != pitch_y
++            || x.stride(1) != 128 || y.stride(1) != 128
++            || x.stride(2) != 1 || y.stride(2) != 1
++            || weights.extent_int(0) < 4 || x.data() == y.data()) return false;
++    int total_x=0, total_y=0;
++    for (int l=0; l<4; ++l) {
++        const auto& w = weights(l);
++        const int k=w.extent_int(0), n=w.extent_int(1);
++        if ((Reverse ? k : n) != 128 || (Reverse ? n : k) < 128
++                || (Reverse ? n : k) > 384 || (Reverse ? n : k) % 128
++                || w.stride(0) != n || w.stride(1) != 1) return false;
++        total_x += (2*l+1)*k;
++        total_y += (2*l+1)*n;
++    }
++    if (total_x != pitch_x || total_y != pitch_y) return false;
++    blas.ensure_bound(stream);
++    const float alpha=1.f, beta=0.f;
++    int start_x=0, start_y=0;
++    for (int l=0; l<4; ++l) {
++        const auto& w=weights(l);
++        const int k=w.extent_int(0), n=w.extent_int(1);
++        const int count=2*l+1;
++        const float* a=w.data();
++        const float* b=x.data()+start_x;
++        float* c=y.data()+start_y;
++        // FP32 multiply and accumulate. Do not opt into FAST_TF32.
++        if (mode == "1" && count>1) {
++            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasGemmStridedBatchedEx(
++                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, n, nodes, k,
++                &alpha, a, CUDA_R_32F, n, 0LL,
++                b, CUDA_R_32F, pitch_x, k,
++                &beta, c, CUDA_R_32F, pitch_y, n,
++                count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++            blas.record_launch();
++            ++launches;
++        } else {
++            for (int m=0;m<count;++m) {
++                KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasGemmEx(
++                    blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, n, nodes, k,
++                    &alpha, a, CUDA_R_32F, n,
++                    b+m*k, CUDA_R_32F, pitch_x,
++                    &beta, c+m*n, CUDA_R_32F, pitch_y,
++                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++                blas.record_launch();
++                ++launches;
++            }
++        }
++        start_x += count*k;
++        start_y += count*n;
++    }
++    return true;
++}
++#endif
+ 
+ // One block copies the contiguous rows for one node and angular degree.
+ // The four instantiations give the profiler separate pack/unpack events.
