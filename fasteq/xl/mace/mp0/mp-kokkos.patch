@@ -1,0 +1,553 @@
+diff --git a/libsymmetrix/source/mace_kokkos_first_interaction.cpp b/libsymmetrix/source/mace_kokkos_first_interaction.cpp
+--- a/libsymmetrix/source/mace_kokkos_first_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_first_interaction.cpp
+@@ -41,6 +41,7 @@
+ #include "mace_jit_r0_arguments.hpp"
+ #include "mace_standard_m0.hpp"
+ #include "mace_standard_r0.hpp"
++#include "xl_mp_policy.hpp"
+ #include "factorized_blas.hpp"
+ 
+ using Kokkos::ALL;
+@@ -653,6 +654,15 @@
+         }
+ #endif
+         bool use_fused_r0_forward = false;
++#ifdef KOKKOS_ENABLE_CUDA
++        if constexpr (std::is_same_v<Precision,float>
++                      && std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
++            use_fused_r0_forward = num_channels == 128 && num_lm == 16 && l_max == 3
++                && !A0_scaled && !edge_weights && !single_layer_readout
++                && !single_layer_tiled_plan_active && !dual_layer_tiled_plan_active
++                && symmetrix::mp_policy::setting("XL_R0_FORWARD","fused") == "fused";
++        }
++#endif
+ #ifdef KOKKOS_ENABLE_HIP
+         if constexpr (std::is_same_v<Precision,float>)
+             use_fused_r0_forward = single_layer_readout;
+@@ -1054,6 +1064,34 @@
+                 else
+                     resolved_executor = StandardR0Executor::v2_edge16;
+             }
++            bool use_warp = false, use_warp16 = false;
++#ifdef KOKKOS_ENABLE_CUDA
++            symmetrix::mp_policy::Probe probe;
++            if constexpr (std::is_same_v<Precision,float> && !ApplyEdgeWeights
++                          && std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
++                // Never replace an explicit evaluator setting or a clipped tile.
++                if (standard_r0_executor == StandardR0Executor::automatic
++                    && active_edge_count > 0 && num_nodes > 0 && edge_count < 0
++                    && edge_receivers.data() && !dual_layer_tiled_plan_active
++                    && !single_layer_tiled_plan_active && !single_layer_readout
++                    && !A0_scaled && num_channels == 128 && num_lm == 16 && l_max == 3) {
++                    using symmetrix::mp_policy::Route;
++                    const auto option = symmetrix::mp_policy::setting("XL_R0_REVERSE","auto");
++                    Route route = Route::edge16;
++                    if (option == "auto" || option == "auto_fast")
++                        route = probe.choose(execution_space,num_nodes,active_edge_count,option=="auto_fast");
++                    else if (option == "warp16") route = Route::warp16;
++                    else if (option == "warp") route = Route::warp;
++                    else if (option == "receiver") route = Route::receiver;
++                    else if (option == "edge32") route = Route::edge32;
++                    use_warp = route == Route::warp;
++                    use_warp16 = route == Route::warp16;
++                    resolved_executor = route == Route::edge16 ? StandardR0Executor::v2_edge16
++                        : route == Route::edge32 ? StandardR0Executor::v2_edge32
++                        : StandardR0Executor::v2_receiver;
++                }
++            }
++#endif
+             switch (resolved_executor) {
+             case StandardR0Executor::v2_edge16:
+             case StandardR0Executor::v2_edge32: {
+@@ -1070,7 +1108,7 @@
+                         r0_arguments.num_edges, base_persistent_blocks,
+                         symmetrix::standard_r0::edge_threads_per_block,
+                         environment.compute_unit_count);
+-                if (standard_r0_executor != StandardR0Executor::v2_edge32)
++                if (resolved_executor != StandardR0Executor::v2_edge32)
+                     symmetrix::standard_r0::
+                         launch_coordinate_reverse_edge16<ApplyEdgeWeights>(
+                         execution_space, persistent_blocks, r0_arguments);
+@@ -1092,11 +1130,17 @@
+                     }
+                 }
+ #endif
+-                symmetrix::standard_r0::
+-                    launch_coordinate_reverse<ApplyEdgeWeights>(
+-                    execution_space, r0_arguments);
++                if (use_warp16)
++                    symmetrix::standard_r0::launch_coordinate_reverse<ApplyEdgeWeights,16>(
++                        execution_space, r0_arguments, true);
++                else
++                    symmetrix::standard_r0::launch_coordinate_reverse<ApplyEdgeWeights>(
++                        execution_space, r0_arguments, use_warp);
+                 break;
+             }
++#ifdef KOKKOS_ENABLE_CUDA
++            probe.finish();
++#endif
+         };
+         const auto launch_reverse = [&]<bool ApplyEdgeWeights>() {
+             if (use_compact_edge_geometry())
+diff --git a/libsymmetrix/source/mace_standard_m1.hpp b/libsymmetrix/source/mace_standard_m1.hpp
+--- a/libsymmetrix/source/mace_standard_m1.hpp
++++ b/libsymmetrix/source/mace_standard_m1.hpp
+@@ -315,6 +315,85 @@
+     default: return 0;
+     }
+ }
++
++#if defined(KOKKOS_ENABLE_CUDA)
++// One thread owns all components of (node, channel). The inputs must be
++// private before the first store because A1_adj aliases A1 on this path.
++struct ReverseChannelInput {
++    float values[input_components];
++
++    KOKKOS_INLINE_FUNCTION float operator()(
++        std::size_t, const int component, int) const
++    {
++        return values[component];
++    }
++};
++
++template <std::size_t Term, typename WeightsView>
++KOKKOS_FORCEINLINE_FUNCTION void accumulate_channel_term(
++    const int type, const int channel, const ReverseChannelInput& input,
++    const WeightsView& weights, float (&adjoints)[input_components])
++{
++    constexpr int a = standard_m0::term_components[Term][0];
++    constexpr int b = standard_m0::term_components[Term][1];
++    constexpr int c = standard_m0::term_components[Term][2];
++    // Visit each distinct leaf once. The stock helper sums the derivatives
++    // of repeated factors before multiplying by the term weight.
++    accumulate_reverse_component_term<a,Term>(
++        0, type, channel, input, weights, adjoints[a]);
++    if constexpr (b >= 0 && b != a)
++        accumulate_reverse_component_term<b,Term>(
++            0, type, channel, input, weights, adjoints[b]);
++    if constexpr (c >= 0 && c != a && c != b)
++        accumulate_reverse_component_term<c,Term>(
++            0, type, channel, input, weights, adjoints[c]);
++}
++
++template <typename WeightsView, std::size_t... Terms>
++KOKKOS_FORCEINLINE_FUNCTION void accumulate_channel_terms(
++    const int type, const int channel, const ReverseChannelInput& input,
++    const WeightsView& weights, float (&adjoints)[input_components],
++    std::index_sequence<Terms...>)
++{
++    // Interleave independent sums without changing any component's order.
++    (accumulate_channel_term<Terms>(
++        type, channel, input, weights, adjoints), ...);
++}
++
++template <typename ExecutionSpace, typename NodeTypesView,
++          typename InputView, typename WeightsView,
++          typename OutputAdjointView, typename InputAdjointView>
++void launch_reverse_device_channel(
++    const ExecutionSpace& execution_space, const int num_nodes,
++    const NodeTypesView node_types, const InputView input,
++    const WeightsView weights, const OutputAdjointView output_adjoint,
++    const InputAdjointView input_adjoint)
++{
++    constexpr int channels = 128;
++    const auto work = static_cast<std::size_t>(num_nodes)*channels;
++    Kokkos::parallel_for(
++        "StandardM1::reverse_device_channel",
++        Kokkos::RangePolicy<ExecutionSpace,Kokkos::IndexType<std::size_t>>(
++            execution_space, 0, work),
++        KOKKOS_LAMBDA (const std::size_t index) {
++            const std::size_t node = index/channels;
++            const int channel = static_cast<int>(index%channels);
++            const int type = node_types(node);
++            const float seed = output_adjoint(node,channel);
++            ReverseChannelInput staged;
++            float adjoints[input_components] = {};
++#pragma unroll
++            for (int k=0; k<input_components; ++k)
++                staged.values[k] = input(node,k,channel);
++            accumulate_channel_terms(
++                type, channel, staged, weights, adjoints,
++                std::make_index_sequence<total_terms>{});
++#pragma unroll
++            for (int k=0; k<input_components; ++k)
++                input_adjoint(node,k,channel) = adjoints[k]*seed;
++        });
++}
++#endif
+ 
+ #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+ template <typename ValuesView>
+@@ -669,6 +748,27 @@
+                 || input.extent(1) != input_adjoint.extent(1)
+                 || input.extent(2) != input_adjoint.extent(2))
+                 return false;
++#if defined(KOKKOS_ENABLE_CUDA)
++            if constexpr (std::is_same_v<ExecutionSpace,Kokkos::Cuda>
++                    && input_components == 16 && total_terms == 94
++                    && std::is_same_v<typename WeightsView::non_const_value_type,float>
++                    && std::is_same_v<typename OutputAdjointView::non_const_value_type,float>
++                    && std::is_same_v<typename InputAdjointView::non_const_value_type,float>) {
++                const char* mode = std::getenv("XL_M1_REVERSE");
++                if ((!mode || std::string_view(mode) == "channel")
++                        && !capture_input_scale_adjoint && channel_count == 128
++                        && input.extent(1) == input_components
++                        && input.extent(2) == 128
++                        && input.stride(0) == input_adjoint.stride(0)
++                        && input.stride(1) == input_adjoint.stride(1)
++                        && input.stride(2) == input_adjoint.stride(2)) {
++                    launch_reverse_device_channel(
++                        execution_space, num_nodes, node_types, input,
++                        weights, output_adjoint, input_adjoint);
++                    return true;
++                }
++            }
++#endif
+             launch_reverse_device_overlap_safe(
+                 execution_space, num_nodes, channel_count, node_types,
+                 input, weights, output_adjoint, input_adjoint,
+diff --git a/libsymmetrix/source/mace_standard_r0.hpp b/libsymmetrix/source/mace_standard_r0.hpp
+--- a/libsymmetrix/source/mace_standard_r0.hpp
++++ b/libsymmetrix/source/mace_standard_r0.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <type_traits>
+ 
+ #include <Kokkos_Core.hpp>
+ 
+@@ -600,6 +601,54 @@
+         });
+ }
+ 
++namespace detail {
++
++#ifdef KOKKOS_ENABLE_CUDA
++// Each vector owns one edge. Independent half-warps can take different
++// cutoff branches and have different tail lengths, so mask every primitive.
++template<int Width>
++struct R0CudaWarp {
++    static_assert(Width == 16 || Width == 32);
++    KOKKOS_INLINE_FUNCTION static unsigned mask()
++    {
++#ifdef __CUDA_ARCH__
++        if constexpr (Width == 16)
++            return 0xffffu << (16*(threadIdx.y & 1));
++#endif
++        return 0xffffffffu;
++    }
++    KOKKOS_INLINE_FUNCTION static int lane()
++    {
++#ifdef __CUDA_ARCH__
++        return static_cast<int>(threadIdx.x) & 31;
++#else
++        return 0;
++#endif
++    }
++
++    KOKKOS_INLINE_FUNCTION static void sync()
++    {
++#ifdef __CUDA_ARCH__
++        __syncwarp(mask());
++#endif
++    }
++
++    KOKKOS_INLINE_FUNCTION static void reduce(float& x, float& y, float& z)
++    {
++#ifdef __CUDA_ARCH__
++#pragma unroll
++        for (int offset=Width/2; offset; offset>>=1) {
++            x += __shfl_down_sync(mask(), x, offset, Width);
++            y += __shfl_down_sync(mask(), y, offset, Width);
++            z += __shfl_down_sync(mask(), z, offset, Width);
++        }
++#endif
++    }
++};
++#endif
++
++} // namespace detail
++
+ template <bool ApplyEdgeWeights,
+           typename ExecutionSpace, typename NodeTypesView,
+           typename NumNeighView, typename NeighTypesView,
+@@ -608,7 +657,7 @@
+           typename CoefficientsView, typename AdjointView,
+           typename HarmonicsView, typename HarmonicsGradientView,
+           typename ScaleSpline, typename DensityStateView,
+-          typename ForceView>
++          typename ForceView, int Width = 32>
+ void launch_coordinate_reverse(
+     const ExecutionSpace& execution_space,
+     int num_nodes,
+@@ -633,7 +682,8 @@
+     HarmonicsGradientView harmonics_gradients,
+     ForceView forces,
+     int workspace_edge_begin = 0,
+-    const double* edge_weights = nullptr)
++    const double* edge_weights = nullptr,
++    bool use_warp_reverse = false, std::integral_constant<int,Width> = {})
+ {
+     using Precision = typename AdjointView::non_const_value_type;
+     const int num_intervals = coefficients.extent_int(1);
+@@ -815,6 +865,115 @@
+     using ScratchView = Kokkos::View<
+         Precision*,typename Member::scratch_memory_space,
+         Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
++#ifdef KOKKOS_ENABLE_CUDA
++    if constexpr (std::is_same_v<ExecutionSpace,Kokkos::Cuda>
++                  && std::is_same_v<Precision,float> && !ApplyEdgeWeights) {
++        if (use_warp_reverse && !apply_density_scale && edge_weights == nullptr
++            && channel_count == 128 && harmonic_count_runtime == 16
++            && coefficients.extent_int(3) == 4*128) {
++            using Warp = detail::R0CudaWarp<Width>;
++            constexpr int groups = 128/Width;
++            constexpr int gradient_size = 3*16;
++            Policy warp_policy(execution_space, num_nodes, groups, Width);
++            if (recompute_harmonic_gradients)
++                warp_policy.set_scratch_size(
++                    0, Kokkos::PerTeam(groups*gradient_size*sizeof(float)));
++            Kokkos::parallel_for(
++                "StandardR0::coordinate_reverse_warp128",
++                warp_policy,
++                KOKKOS_LAMBDA (const Member& team) {
++                    ScratchView scratch(team.team_scratch(0),
++                        recompute_harmonic_gradients ? groups*gradient_size : 0);
++                    const int receiver = team.league_rank();
++                    const int rank = team.team_rank();
++                    const int lane = Warp::lane();
++                    const int receiver_type = type_to_active(node_types(receiver));
++                    const int begin = first_neigh(receiver);
++                    const int count = num_neigh(receiver);
++                    for (int i=rank; i<count; i+=groups) {
++                        const int edge = begin+i;
++                        const double r = radius(edge);
++                        if (!(r < cutoff)) continue;
++                        const std::size_t local_edge =
++                            static_cast<std::size_t>(edge-workspace_edge_begin);
++                        const int pair = receiver_type*active_type_count+neigh_types(edge);
++                        int interval = static_cast<int>(Kokkos::floor(
++                            (r-spline_min)/spline_h));
++                        float x = static_cast<float>(r-spline_min-spline_h*interval);
++                        if (interval < 0) {
++                            interval = 0;
++                            x = 0.0f;
++                        } else if (interval >= num_intervals) {
++                            interval = num_intervals-1;
++                            x = static_cast<float>(spline_h);
++                        }
++                        const float xx = x*x;
++                        const float xxx = xx*x;
++                        const float ux = direction_component<float>(
++                            xyz, radius, edge, 0, coordinates_are_unit);
++                        const float uy = direction_component<float>(
++                            xyz, radius, edge, 1, coordinates_are_unit);
++                        const float uz = direction_component<float>(
++                            xyz, radius, edge, 2, coordinates_are_unit);
++                        const float* grad;
++                        if (recompute_harmonic_gradients) {
++                            float* tile = scratch.data()+rank*gradient_size;
++                            if (lane == 0) {
++                                const float direction[3] = {ux, uy, uz};
++                                normalized_spherical_harmonic_gradients_from_direction<3>(
++                                    direction, static_cast<float>(r), tile);
++                            }
++                            Warp::sync();
++                            grad = tile;
++                        } else {
++                            grad = harmonics_gradients.data()+local_edge*gradient_size;
++                        }
++                        float fx = 0.0f, fy = 0.0f, fz = 0.0f;
++                        // Width 16 matches the stock edge16 summation tree.
++                        // Keep the outer loop rolled to limit register pressure.
++#pragma unroll 1
++                        for (int c=lane; c<128; c+=Width) {
++#pragma unroll
++                            for (int l=0; l<4; ++l) {
++                                const int f = l*128+c;
++                                const float c0 = coefficients(pair,interval,0,f);
++                                const float c1 = coefficients(pair,interval,1,f);
++                                const float c2 = coefficients(pair,interval,2,f);
++                                const float c3 = coefficients(pair,interval,3,f);
++                                const float value = c0+c1*x+c2*xx+c3*xxx;
++                                const float deriv = c1+2*c2*x+3*c3*xx;
++#pragma unroll
++                                for (int lm=l*l; lm<(l+1)*(l+1); ++lm) {
++                                    const float adj = output_adjoint(receiver,lm,c);
++                                    const float radial =
++                                        deriv*harmonics_values(16*local_edge+lm)*adj;
++                                    const float angular = value*adj;
++                                    // Keep the same multiply rounded before the FMA
++                                    // as the rolled edge16 kernel on sm_90. Otherwise
++                                    // unrolling can contract a different term per axis.
++                                    fx += fmaf(radial,ux,angular*grad[lm]);
++                                    fy += fmaf(radial,uy,angular*grad[16+lm]);
++                                    fz += fmaf(radial,uz,angular*grad[32+lm]);
++                                }
++                            }
++                        }
++                        // Finish all scratch reads before lane zero can recycle
++                        // the same private tile for its next edge.
++                        if (recompute_harmonic_gradients) Warp::sync();
++                        Warp::reduce(fx,fy,fz);
++                        if (lane == 0) {
++                            forces(3*local_edge)   -= static_cast<double>(fx);
++                            forces(3*local_edge+1) -= static_cast<double>(fy);
++                            forces(3*local_edge+2) -= static_cast<double>(fz);
++                        }
++                    }
++                });
++            return;
++        }
++    }
++#else
++    static_cast<void>(use_warp_reverse);
++#endif
+     Policy policy(
+         execution_space, num_nodes,
+         reverse_team_size, reverse_vector_length);
+@@ -1648,10 +1807,11 @@
+         args.use_precomputed_scale_adjoint);
+ }
+ 
+-template<bool ApplyEdgeWeights, typename ExecutionSpace, typename Precision>
++template<bool ApplyEdgeWeights, int Width=32, typename ExecutionSpace, typename Precision>
+ void launch_coordinate_reverse(
+     const ExecutionSpace& execution_space,
+-    const R0LogicalArguments<Precision>& args)
++    const R0LogicalArguments<Precision>& args,
++    bool use_warp_reverse = false)
+ {
+     const std::int64_t edge_end = args.edge_begin+args.num_edges;
+     const auto edge_extent = static_cast<std::size_t>(edge_end);
+@@ -1691,7 +1851,8 @@
+                     ? 0 : 3*workspace_edge_extent*args.harmonic_count),
+             detail::logical_view<double,ExecutionSpace>(
+                 args.directed_forces, 3*workspace_edge_extent),
+-            static_cast<int>(args.workspace_edge_begin), args.edge_weights);
++            static_cast<int>(args.workspace_edge_begin), args.edge_weights,
++            use_warp_reverse, std::integral_constant<int,Width>{});
+     };
+     if (args.coordinates_are_unit)
+         invoke(detail::logical_const_view<Precision,ExecutionSpace>(
+diff --git a/libsymmetrix/source/xl_mp_policy.hpp b/libsymmetrix/source/xl_mp_policy.hpp
+new file mode 100644
+--- /dev/null
++++ b/libsymmetrix/source/xl_mp_policy.hpp
+@@ -0,0 +1,114 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <stdexcept>
++#include <string_view>
++
++namespace symmetrix::mp_policy {
++
++// Thread-local, bounded cache. A process can host more than one CUDA device.
++// No extra launches: each of the first 6 or 15 actual evaluations measures one
++// candidate. Compare medians of three normalized samples to reject jitter.
++enum class Route : int { edge16, warp16, edge32, receiver, warp };
++constexpr std::array<const char*, 5> labels{"edge16", "warp16", "edge32", "receiver", "warp"};
++inline int size_band(int n) {
++    int b = 0;
++    while (n > 1) { n >>= 1; ++b; }
++    return b;
++}
++inline int degree_band(int n, int edges) {
++    const auto d = edges / std::max(n,1);
++    return d < 24 ? 0 : d < 48 ? 1 : d < 80 ? 2 : 3;
++}
++struct Trial {
++    int count = 0;
++    int candidates = 2;
++    Route best = Route::edge16;
++    float times[5][3] = {};
++    bool ready() const { return count >= 3*candidates; }
++    Route current() const {
++        // Reverse the middle round to limit systematic clock drift.
++        if (ready()) return best;
++        const int round = count/candidates;
++        const int i = count%candidates;
++        return static_cast<Route>(round==1 ? candidates-1-i : (i+1)%candidates);
++    }
++    void add(float elapsed_ms, int edges) {
++        if (ready() || !std::isfinite(elapsed_ms) || elapsed_ms <= 0 || edges <= 0)
++            return;
++        times[static_cast<int>(current())][count/candidates] = elapsed_ms / edges;
++        if (++count == 3*candidates) {
++            for (auto &t : times) std::sort(t,t+3);
++            // Prefer the stock reduction order in a near-tie.
++            for (int i=1; i<candidates; ++i)
++                if (times[i][1] < times[static_cast<int>(best)][1]*0.99f)
++                    best = static_cast<Route>(i);
++        }
++    }
++};
++
++inline std::string_view setting(const char* name, const char* fallback) {
++    const char* s = std::getenv(name);
++    return s && *s ? s : fallback;
++}
++} // namespace symmetrix::mp_policy
++
++#if defined(KOKKOS_ENABLE_CUDA)
++#include <cuda_runtime_api.h>
++#include <map>
++#include <tuple>
++namespace symmetrix::mp_policy {
++// Event timing isolates the reverse kernel from preceding asynchronous work.
++// No device-wide sync. An active CUDA graph capture never probes candidates.
++class Probe {
++    cudaEvent_t begin_ = nullptr, end_ = nullptr;
++    cudaStream_t stream_ = nullptr;
++    Trial* trial_ = nullptr;
++    int edges_ = 0, nodes_ = 0;
++public:
++    Probe() = default;
++    Probe(const Probe&) = delete;
++    Probe& operator=(const Probe&) = delete;
++    ~Probe() {
++        if (begin_) cudaEventDestroy(begin_);
++        if (end_) cudaEventDestroy(end_);
++    }
++    Route choose(const Kokkos::Cuda& exec, int n, int edges, bool allow_reordering) {
++        static thread_local std::map<std::tuple<int,int,int,bool>, Trial> cache;
++        auto& t = cache[{exec.cuda_device(),size_band(n),degree_band(n,edges),allow_reordering}];
++        t.candidates = allow_reordering ? 5 : 2;
++        if (t.ready()) return t.best;
++        stream_ = exec.cuda_stream();
++        cudaStreamCaptureStatus capturing;
++        if (cudaStreamIsCapturing(stream_, &capturing) != cudaSuccess
++            || capturing != cudaStreamCaptureStatusNone)
++            return Route::edge16;
++        if (cudaEventCreate(&begin_) != cudaSuccess || cudaEventCreate(&end_) != cudaSuccess
++            || cudaEventRecord(begin_,stream_) != cudaSuccess)
++            return Route::edge16;
++        trial_ = &t;
++        edges_ = edges;
++        nodes_ = n;
++        return t.current();
++    }
++    void finish() {
++        if (!trial_) return;
++        float ms = 0;
++        if (cudaEventRecord(end_,stream_) != cudaSuccess ||
++            cudaEventSynchronize(end_) != cudaSuccess ||
++            cudaEventElapsedTime(&ms,begin_,end_) != cudaSuccess)
++            throw std::runtime_error("R0 CUDA timing failed");
++        trial_->add(ms,edges_);
++        if (trial_->ready() && setting("XL_R0_LOG","0") == "1")
++            std::fprintf(stderr, "XL_R0 nodes=%d edges=%d winner=%s ns_per_edge=%.4f,%.4f,%.4f,%.4f,%.4f\n",
++                nodes_,edges_,labels[static_cast<int>(trial_->best)],
++                1e6*trial_->times[0][1],1e6*trial_->times[1][1],
++                1e6*trial_->times[2][1],1e6*trial_->times[3][1],1e6*trial_->times[4][1]);
++    }
++};
++} // namespace symmetrix::mp_policy
++#endif
