@@ -1,0 +1,205 @@
+--- a/libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp
++++ b/libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp
+@@ -4902,47 +4902,42 @@
+     for (const int type : node_types)
+         if (type < 0 || type >= atomic_numbers_host.size())
+             throw std::out_of_range("MACEKokkos active type index is out of range.");
+-    if (node_types == active_types
+-        && (!uses_prepared_execution(streamed_edges) || factorized_ready))
++    // Restricted build for the verified MP-0 medium residual checkpoint.
++    // The first projection is receiver invariant. H0 still depends on sender.
++    if (!std::is_same_v<Precision,float> || !uses_direct_execution(streamed_edges)
++        || !first_interaction_residual || single_layer_readout || A0_scaled || A1_scaled
++        || compact_radial_model->uses_distance_transform()
++        || atomic_numbers_host.size()!=89 || num_channels!=128
++        || direct_foundation_pipeline_enabled)
++        throw std::runtime_error("Not eligible for MP-0 shared radial inference.");
++    if (!active_types.empty() && num_active_types==1
++        && R0_spline_coefficients.extent(0)==atomic_numbers_host.size())
+         return;
+-
++    for (const auto& m : A0_weights_host)
++        if (m!=A0_weights_host.front())
++            throw std::runtime_error("Receiver-dependent A0 cannot use the shared table.");
+     Kokkos::fence();
+-    const int active_count = node_types.size();
+-    const int pair_count = active_count*(active_count+1)/2;
++    const int active_count=1, pair_count=1;
++    const int n_species=static_cast<int>(atomic_numbers_host.size());
+     auto pair_tables = std::vector<CompactRadialPairTables>();
+-    pair_tables.reserve(pair_count);
+-    auto factorized_pair_tables = std::vector<CompactRadialFactorizedPairTables>();
+-    const bool prepare_factorized_tables = !direct_foundation_pipeline_enabled
+-        && uses_prepared_execution(streamed_edges) && !single_layer_readout;
+-    if (prepare_factorized_tables)
+-        factorized_pair_tables.reserve(pair_count);
+-    for (int active_i=0; active_i<active_count; ++active_i)
+-        for (int active_j=active_i; active_j<active_count; ++active_j) {
+-            pair_tables.push_back(compact_radial_model->materialize_pair(
+-                node_types[active_i], node_types[active_j]));
+-            if (prepare_factorized_tables)
+-                factorized_pair_tables.push_back(
+-                    compact_radial_model->materialize_factorized_pair(
+-                        node_types[active_i], node_types[active_j]));
+-        }
+-
++    pair_tables.push_back(compact_radial_model->materialize_pair(0,0));
++    auto factorized_pair_tables=std::vector<CompactRadialFactorizedPairTables>();
++    const bool prepare_factorized_tables=false;
+     const double h0 = compact_radial_model->spline_h("R0");
+     const double h1 = compact_radial_model->spline_h("R1");
+     const double x0 = compact_radial_model->spline_min();
+     const int r0_spline_nodes = compact_radial_model->num_spline_points("R0");
+     const int R0_functions = (l_max+1)*num_channels;
+     auto new_R0_coefficients = Kokkos::View<Precision****,Kokkos::LayoutRight>(
+-        "R0 compact coefficients", active_count*active_count,
++        "R0 compact coefficients", n_species,
+         r0_spline_nodes-1, 4, R0_functions);
+     auto h_R0_coefficients = Kokkos::create_mirror_view(new_R0_coefficients);
+-    for (int active_i=0; active_i<active_count; ++active_i) {
+-        for (int active_j=0; active_j<active_count; ++active_j) {
+-            const int ordered_pair = active_i*active_count+active_j;
+-            const int unordered_pair = (active_i <= active_j)
+-                ? active_i*(2*active_count-active_i-1)/2+active_j
+-                : active_j*(2*active_count-active_j-1)/2+active_i;
+-            const int global_i = node_types[active_i];
+-            const int global_j = node_types[active_j];
++    for (int active_i=0; active_i<1; ++active_i) {
++        for (int active_j=0; active_j<n_species; ++active_j) {
++            const int ordered_pair=active_j;
++            const int unordered_pair=0;
++            const int global_i=0;
++            const int global_j=active_j;
+             const auto& values = pair_tables[unordered_pair].R0.values;
+             const auto& derivatives = pair_tables[unordered_pair].R0.derivatives;
+             if (values.size() != R0_functions || derivatives.size() != R0_functions)
+@@ -5038,7 +5033,7 @@
+
+     auto new_type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers_host.size());
+     auto h_type_to_active = Kokkos::create_mirror_view(new_type_to_active);
+-    Kokkos::deep_copy(h_type_to_active, -1);
++    Kokkos::deep_copy(h_type_to_active, 0);
+     auto new_active_atomic_numbers = std::vector<int>();
+     new_active_atomic_numbers.reserve(active_count);
+     for (int active=0; active<active_count; ++active) {
+@@ -5064,7 +5059,7 @@
+     type_to_active = new_type_to_active;
+     num_active_types = active_count;
+     active_atomic_numbers = std::move(new_active_atomic_numbers);
+-    active_types = std::move(node_types);
++    active_types = {0};
+     if (direct_foundation_pipeline_enabled) {
+         factorized_schedule_dirty = true;
+         invalidate_factorized_prepared_graph();
+--- a/libsymmetrix/source/mace_standard_r0.hpp
++++ b/libsymmetrix/source/mace_standard_r0.hpp
+@@ -94,7 +94,7 @@
+                     if (!(radius(edge) < cutoff))
+                         continue;
+                     const int neighbor_type =
+-                        type_to_active(neigh_types(edge));
++                        neigh_types(edge);
+                     const int edge_type = receiver_type <= neighbor_type
+                         ? receiver_type
+                             *(2*active_type_count-receiver_type-1)/2
+@@ -128,7 +128,7 @@
+                     if (!(radius(edge) < cutoff))
+                         return;
+                     const int neighbor_type =
+-                        type_to_active(neigh_types(edge));
++                        neigh_types(edge);
+                     const int edge_type = receiver_type <= neighbor_type
+                         ? receiver_type
+                             *(2*active_type_count-receiver_type-1)/2
+@@ -217,7 +217,7 @@
+                     const std::size_t harmonic_offset = static_cast<std::size_t>(
+                         edge-workspace_edge_begin)*harmonic_count_runtime;
+                     const int neighbor_type =
+-                        type_to_active(neigh_types(edge));
++                        neigh_types(edge);
+                     const int edge_type = receiver_type
+                         *active_type_count+neighbor_type;
+                     int interval = static_cast<int>(Kokkos::floor(
+@@ -313,7 +313,7 @@
+                 const std::size_t harmonic_offset = static_cast<std::size_t>(
+                     edge-workspace_edge_begin)*harmonic_count_runtime;
+                 const int neighbor_type =
+-                    type_to_active(neigh_types(edge));
++                    neigh_types(edge);
+                 const int edge_type = receiver_type
+                     *active_type_count+neighbor_type;
+                 int interval = static_cast<int>(Kokkos::floor(
+@@ -436,7 +436,7 @@
+                 const std::size_t harmonic_offset = static_cast<std::size_t>(
+                     edge-workspace_edge_begin)*harmonic_count_runtime;
+                 const int neighbor_type =
+-                    type_to_active(neigh_types(edge));
++                    neigh_types(edge);
+                 const int edge_type = receiver_type
+                     *active_type_count+neighbor_type;
+                 int interval = static_cast<int>(Kokkos::floor(
+@@ -671,7 +671,7 @@
+                         workspace_edge*harmonic_count_runtime;
+                     const std::size_t gradient_offset = 3*harmonic_offset;
+                     const int neighbor_type =
+-                        type_to_active(neigh_types(edge));
++                        neigh_types(edge);
+                     const int edge_type = receiver_type
+                         *active_type_count+neighbor_type;
+                     int interval = static_cast<int>(Kokkos::floor(
+@@ -847,7 +847,7 @@
+                 const std::size_t harmonic_offset =
+                     workspace_edge*harmonic_count_runtime;
+                 const std::size_t gradient_offset = 3*harmonic_offset;
+-                const int neighbor_type = type_to_active(neigh_types(edge));
++                const int neighbor_type = neigh_types(edge);
+                 const int edge_type = receiver_type
+                     *active_type_count+neighbor_type;
+                 int interval = static_cast<int>(Kokkos::floor(
+@@ -1043,7 +1043,7 @@
+                 const int receiver_type =
+                     type_to_active(node_types(receiver));
+                 const int neighbor_type =
+-                    type_to_active(neigh_types(edge));
++                    neigh_types(edge);
+                 const int edge_type = receiver_type
+                     *active_type_count+neighbor_type;
+                 int interval = static_cast<int>(Kokkos::floor(
+@@ -1201,7 +1201,7 @@
+                 if (edge_active) {
+                     receiver = edge_receivers(edge);
+                     receiver_type = type_to_active(node_types(receiver));
+-                    neighbor_type = type_to_active(neigh_types(edge));
++                    neighbor_type = neigh_types(edge);
+                     edge_type = receiver_type
+                         *active_type_count+neighbor_type;
+                     interval = static_cast<int>(Kokkos::floor(
+--- a/libsymmetrix/source/mace_kokkos_first_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_first_interaction.cpp
+@@ -448,6 +448,8 @@
+         throw std::runtime_error("MACEKokkos radial cache has not been prepared.");
+     ensure_mh0_a0_forward_capacity(num_nodes);
+     standard_r0_module_active = use_r0_comparison_dispatch();
++    if (!standard_r0_module_active || selected_r0_implementation!=R0Implementation::builtin)
++        throw std::runtime_error("Shared radial specialization requires builtin R0.");
+     if (standard_r0_module_active) {
+         if (A0_scaled && standard_r0_density_state.extent(0)
+                 < static_cast<std::size_t>(num_nodes))
+@@ -716,7 +718,7 @@
+                 const std::size_t edge = static_cast<std::size_t>(ij);
+                 const Precision weight = apply_edge_weights
+                     ? static_cast<Precision>(edge_weights[edge]) : Precision(1);
+-                const int type_j = type_to_active(neigh_types(ij));
++                const int type_j = neigh_types(ij);
+                 const int edge_type = type_i*num_types+type_j;
+                 int interval = static_cast<int>(Kokkos::floor((r(ij)-x0)/h));
+                 spline_coordinate_type x = static_cast<spline_coordinate_type>(
+@@ -1152,7 +1154,7 @@
+                     ? static_cast<Precision>(edge_weights[edge]) : Precision(1);
+                 const std::size_t workspace_edge = edge
+                     -static_cast<std::size_t>(edge_begin);
+-                const int type_j = type_to_active(neigh_types(ij));
++                const int type_j = neigh_types(ij);
+                 const int edge_type = type_i*num_types+type_j;
+                 int interval = static_cast<int>(Kokkos::floor((r(ij)-x0)/h));
+                 force_accumulation_type x =

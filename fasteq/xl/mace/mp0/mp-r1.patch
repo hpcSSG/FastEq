@@ -1,0 +1,52 @@
+--- a/libsymmetrix/source/mace_kokkos_runtime.cpp
++++ b/libsymmetrix/source/mace_kokkos_runtime.cpp
+@@ -7123,10 +7123,18 @@
+ template <typename Precision>
+ bool MACEKokkos<Precision>::factorized_direct_profile_requested() const
+ {
++    // Format-4 residual MACE supplies R1 with H1 including the projected
++    // skip. The readout and H2 keep the separate pre-linear-up scalar and
++    // its direct adjoint. Neither changes the fixed-weight R1 kernel ABI.
++    const bool cuda_residual = first_interaction_residual
++        && h1_affine_pre_linear_up() && !has_field_coupling && !has_les_section
++        && num_interactions == 2 && !single_layer_readout
++        && std::is_same_v<Precision, float> && jit_cuda_plugin_ready();
+     return uses_direct_execution(streamed_edges)
+         && factorized_source_strategy == FactorizedSourceStrategy::jit_plugin
+         && (jit_host_plugin_ready() || jit_device_plugin_ready())
+-        && !first_interaction_residual && !h1_affine_pre_linear_up()
++        && ((!first_interaction_residual && !h1_affine_pre_linear_up())
++            || cuda_residual)
+         && !factorized_observer_enabled
+         && !execution_parameter_gradients_enabled;
+ }
+--- a/libsymmetrix/source/mace_kokkos_h1_phi1.cpp
++++ b/libsymmetrix/source/mace_kokkos_h1_phi1.cpp
+@@ -455,6 +455,12 @@
+     const auto residual = fused
+         ? H1_first_residual_fused_weights
+         : H1_first_residual_weights;
++    // Only lm == 0 owns the additional scalar write. Use the original
++    // residual there and its projected version in the R1 input.
++    const bool join_scalar = fused && h1_affine_pre_linear_up()
++        && use_factorized_direct_inference();
++    const auto scalar_output = h1_affine_M0_scalar;
++    const auto scalar_skip = H1_first_residual_weights;
+     Kokkos::parallel_for(
+         "MACEKokkos::add_H1_first_residual",
+         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+@@ -465,9 +471,12 @@
+             const std::size_t node_lm = work/num_channels;
+             const int lm = node_lm%num_LM;
+             const int node = node_lm/num_LM;
+-            H1(node,lm,k) += residual(node_types(node),lm,k);
++            const int species = node_types(node);
++            H1(node,lm,k) += residual(species,lm,k);
++            if (join_scalar && lm == 0)
++                scalar_output(node,0,k) += scalar_skip(species,0,k);
+         });
+-    if (fused && h1_affine_pre_linear_up()) {
++    if (fused && h1_affine_pre_linear_up() && !join_scalar) {
+         // Scalar pre-linear_up features M0 P0 + residual (format-4 maps' input).
+         const auto scalar = h1_affine_M0_scalar;
+         const auto unfused = H1_first_residual_weights;
