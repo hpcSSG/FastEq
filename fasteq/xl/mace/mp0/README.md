@@ -29,6 +29,9 @@ git -C "$XL_SRC" apply "$mp/mp-cuda.patch"
 # Optional A1 GEMM with direct reads and writes on the MP-0 activation layout.
 git -C "$XL_SRC" apply --check "$mp/mp-a1.patch"
 git -C "$XL_SRC" apply "$mp/mp-a1.patch"
+# Optional high-accuracy radial path for both interactions.
+git -C "$XL_SRC" apply --check "$mp/mp-spline4096.patch"
+git -C "$XL_SRC" apply "$mp/mp-spline4096.patch"
 CUDA_HOME=/usr/local/cuda-12.8 bash "$mp/build_native.sh" "$XL_SRC" "$OUT"
 python "$mp/prepare_frontend.py" --output "$OUT/frontend"
 export PYTHONPATH="$OUT/frontend:$OUT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -41,6 +44,58 @@ renderer. Keep the original install available. You can also pass
 `--source /path/to/site-packages/symmetrix` to the preparation script.
 With an existing compatible MP-0 native backend, only prepare the frontend
 and use the existing backend directory on `PYTHONPATH`.
+
+## High-accuracy segmented EFS
+
+With the optional native patch and a newly prepared frontend, set
+`XL_RADIAL=spline4096 XL_MP_CUDA=1 XL_A1_FUSED=1 XL_R1_TILE=0` and use
+the **horner** backend of `fasteq/xl/mace/engine.py`. Unset
+`XL_MP_CUDA_SKIP`. Leave XL_RADIAL unset for the original spline path.
+The segmented runner installs the tables on first bind. A bare calculator
+call outside that runner still uses XL's original tables. Call
+`runner.close()` after the last evaluation when embedding the runner.
+
+This profile targets the frozen 89-element medium export whose SHA-256
+is pinned in `spline4096.py`. It requires NumPy, SciPy, CUDA PyTorch for
+storage, and cuBLAS 12. Use one runner per worker with a complete graph on
+one device and one host thread. Only first-order EFS is supported.
+The prepared geometry must have positive edge lengths.
+
+At initialization both distance MLPs are evaluated in FP64 on 4097 knots
+over 0–6 Å. The native kernels evaluate the FP32 cubic and its derivative
+from the same coefficients. R0 multiplies by the sender embedding before
+aggregation. Receiver-independent A0 commutes with that sum, so four
+strided batched GEMMs apply it per node and the reverse uses its transpose.
+R1 shares a table across edge types. The two tables use 112 MiB, plus one
+reusable workspace of 2048 FP32 values per node. No per-edge radial packet
+or per-step CPU MLP is required.
+
+Run each mode in a fresh process. Each input NPZ contains Cartesian
+`x[N,3]`, cells `h[B,3,3]`, `sizes[B]`, atomic numbers `z[N]`, and
+`raw[5*E]` (receivers, senders, then flattened integer shifts). Reference
+arrays are `energy[B]`, `forces[N,3]`, and `stress[B,3,3]` in eV and Å units.
+
+```bash
+for mode in native horner spline4096; do
+    python "$mp/check_spline4096.py" "$mode" "$MODEL" "$GRAPHS"/*.npz --cache "$OUT/cache"
+done
+```
+
+On 1,000 crystals (36,300 nodes, 1,339,956 directed edges), the median
+of three H100 runs with 30 timed evaluations per run was:
+
+| Whole-module FP32 profile | R0 incl. A0 (ms) | R1 (ms) | EFS (ms) | Device peak (GiB) | Relative force L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| XL direct, native R1 | 4.20 | 12.29 | 24.40 | 3.225 | 1.46e-3 |
+| FastEq Horner | 4.20 | 12.20 | 24.29 | 3.225 | 1.46e-3 |
+| FastEq 4096 | 5.37 | 13.73 | 27.11 | 3.676 | 1.44e-6 |
+
+All three runs used the same direct CUDA backend with batched A1.
+R0 and R1 are forward plus reverse kernel times from separate traces.
+EFS includes geometry updates, reductions and host output on a prepared
+graph. The peak is sampled whole-device NVML usage during warmup on an
+otherwise idle device. The reference uses the original radial networks.
+These measurements do not include startup or neighbor construction.
 
 ## Run
 

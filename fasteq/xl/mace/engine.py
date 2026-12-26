@@ -69,6 +69,10 @@ def load_model(model, backend, cache_dir):
         else:
             raise ValueError(f"Unknown backend {backend}")
     evaluator = calculator.evaluator
+    if backend == "horner" and os.environ.get("XL_RADIAL") == "spline4096":
+        if not getattr(calculator, "fasteq_r1_info", {}).get("spline4096"):
+            raise RuntimeError("Rebuild the FastEq spline4096 frontend")
+        calculator._fasteq_spline_model = str(model)
     if not (evaluator.first_interaction_residual
             and evaluator.factorized_execution_profile == "direct_fixed_weight"):
         raise ValueError("Expected a residual MP-0 model with direct fixed-weight execution")
@@ -95,6 +99,13 @@ class SegmentedMACE:
         self.lookup[numbers] = np.arange(len(numbers))
         self.generation = None
         self.builds = self.calls = 0
+        self.spline = None
+
+    def close(self):
+        if self.spline is not None:
+            self.spline.close()
+            self.spline = None
+            self.generation = None
 
     def bind(self, x, cells, sizes, numbers, raw):
         n = len(x)
@@ -117,6 +128,16 @@ class SegmentedMACE:
         owner = np.repeat(np.arange(len(cells), dtype=np.int32), sizes)
         if (owner[i] != owner[j]).any():
             raise ValueError("Cross-crystal COO edge")
+        model = vars(self.calculator).get("_fasteq_spline_model")
+        if model is not None:
+            if self.spline is None:
+                if __package__:
+                    from .mp0.spline4096 import Spline4096
+                else:
+                    from mp0.spline4096 import Spline4096
+                self.spline = Spline4096(model, self.calculator, n)
+            elif self.spline.nodes != n:
+                self.spline.resize(n)
         ptr = np.cumsum(np.r_[0, sizes], dtype=np.int64)
         degree = np.bincount(i, minlength=n).astype(np.int32)
         edge_ptr = np.cumsum(np.r_[0, degree], dtype=np.int64)[ptr]
@@ -145,7 +166,10 @@ class SegmentedMACE:
             raise ValueError("New topology required for this batch")
         else:
             self.ev._update_factorized_segment_cells(self.generation, cells.reshape(-1))
-        self.compute(self.generation, x.reshape(-1))
+        if self.spline is None:
+            self.compute(self.generation, x.reshape(-1))
+        else:
+            self.spline.compute(self.compute, self.generation, x.reshape(-1), len(self.i))
         node_energy = getattr(self.ev, "_node_energies", None)
         values = node_energy(n) if callable(node_energy) else self.ev.node_energies
         energy = np.add.reduceat(np.asarray(values, dtype=np.float64)[:n], self.ptr[:-1])
@@ -163,6 +187,13 @@ class SegmentedMACE:
 def serve(link, model, backend, cache_dir):
     calculator, info = load_model(model, backend, cache_dir)
     engine = SegmentedMACE(calculator)
+    try:
+        _serve(link, engine, info)
+    finally:
+        engine.close()
+
+
+def _serve(link, engine, info):
     link.send_bytes(json.dumps(info).encode())
     while True:
         try:

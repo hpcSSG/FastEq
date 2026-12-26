@@ -423,6 +423,19 @@ def customize(instance, attempt, plan):
     require(width in ("0", "32"), "XL_R1_TILE must be 0 or 32")
     if width == "32":
         source = tile_source(source)
+    dense = os.environ.get("XL_RADIAL") == "spline4096"
+    if dense:
+        require(digest(source.encode()) == HORNER_SHA, "spline4096 requires untiled Horner")
+        # Only the scoped native dispatch sets edge_types to zero. Other calls
+        # continue to use XL's normal pair table even with this module loaded.
+        anchor = "    const float x = point.x;"
+        pos = source.index(anchor, source.index("void fe_cubic("))
+        source = (
+            source[:pos]
+            + "    if (!radial.edge_types) edge_type = 0;\n"
+            + source[pos:]
+            + '\nextern "C" __global__ void fasteq_spline4096_v1() {}\n'
+        )
     identity = dict(
         backend="fasteq.xl.mace.direct",
         git=REV,
@@ -431,6 +444,8 @@ def customize(instance, attempt, plan):
         source_sha=digest(source.encode()),
     )
     args = dict(attempt.arguments)
+    if dense:
+        identity["spline4096"] = True
     args["build"] = dict(args["build"], fasteq_r1=identity)
     instance.fasteq_r1_info = identity
     return replace(attempt, source=source, arguments=args)

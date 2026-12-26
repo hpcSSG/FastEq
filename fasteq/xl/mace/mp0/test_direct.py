@@ -75,12 +75,20 @@ class TestDirect(unittest.TestCase):
                                evaluator=SimpleNamespace(first_interaction_residual=True))
         attempt = Attempt(Path(NATIVE).read_text(), {"build": {"target": "sm90"}})
         plan = SimpleNamespace(backend="cuda", normalized_target=90)
-        with patch.dict(os.environ, XL_R1_TILE="0"):
+        with patch.dict(os.environ, XL_R1_TILE="0", XL_RADIAL="spline"):
             new = renderer.customize(calc, attempt, plan)
         self.assertEqual(renderer.digest(new.source.encode()), renderer.HORNER_SHA)
         self.assertEqual(new.arguments["build"]["fasteq_r1"]["source_sha"], renderer.HORNER_SHA)
         self.assertNotIn("fasteq_r1", attempt.arguments["build"])
-        with patch.dict(os.environ, XL_R1_TILE="32"):
+        with patch.dict(os.environ, XL_R1_TILE="0", XL_RADIAL="spline4096"):
+            dense = renderer.customize(calc, attempt, plan)
+        self.assertIn("fasteq_spline4096_v1", dense.source)
+        self.assertTrue(dense.arguments["build"]["fasteq_r1"]["spline4096"])
+        self.assertNotEqual(dense.arguments, new.arguments)
+        with patch.dict(os.environ, XL_R1_TILE="32", XL_RADIAL="spline4096"):
+            with self.assertRaisesRegex(ValueError, "untiled"):
+                renderer.customize(calc, attempt, plan)
+        with patch.dict(os.environ, XL_R1_TILE="32", XL_RADIAL="spline"):
             tiled = renderer.customize(calc, attempt, plan)
         self.assertIn("constexpr int Tile = 32;", tiled.source)
         self.assertEqual(renderer.digest(tiled.source.encode()), renderer.TILED_SHA)
