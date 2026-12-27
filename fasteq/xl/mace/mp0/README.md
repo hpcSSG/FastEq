@@ -32,6 +32,9 @@ git -C "$XL_SRC" apply "$mp/mp-a1.patch"
 # Optional direct R0 and R1 MLPs for SegmentedMACE. Apply after mp-a1.patch.
 git -C "$XL_SRC" apply --check "$mp/mp-exact.patch"
 git -C "$XL_SRC" apply "$mp/mp-exact.patch"
+# Optional precision controls. Apply after mp-exact.patch.
+git -C "$XL_SRC" apply --check "$mp/mp-precision.patch"
+git -C "$XL_SRC" apply "$mp/mp-precision.patch"
 CUDA_HOME=/usr/local/cuda-12.8 bash "$mp/build_native.sh" "$XL_SRC" "$OUT"
 python "$mp/prepare_frontend.py" --output "$OUT/frontend"
 export PYTHONPATH="$OUT/frontend:$OUT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -42,8 +45,10 @@ The build uses XL's development runtime component. The Python overlay
 links to the installed package and writes a private calculator and direct
 renderer. Keep the original install available. You can also pass
 `--source /path/to/site-packages/symmetrix` to the preparation script.
-With an existing compatible MP-0 native backend, only prepare the frontend
-and use the existing backend directory on `PYTHONPATH`.
+An existing compatible MP-0 native backend can be reused for its original
+features. The precision controls require rebuilding both the native backend
+and frontend using the commands above. Earlier builds may silently ignore
+the native flags even when the Python engine reports them as enabled.
 
 ## Run
 
@@ -196,6 +201,39 @@ Test the generator and all six CUDA variants from the FastEq checkout.
 python fasteq/xl/mace/mp0/test_radial_codegen.py
 python fasteq/xl/mace/mp0/check_fused.py /path/to/mp.json
 ```
+
+## Ordered reductions and mixed precision
+
+The optional `mp-precision.patch` targets the same segmented MP-0 medium
+engine. Use a newly built backend and a matching frontend. Run the four
+combinations of the following two controls in separate worker processes.
+Both default to 0, preserving the original network schedule and JIT key.
+
+```bash
+export XL_MP_CUDA=1 XL_RADIAL=network XL_R1_TILE=32 XL_A1_FUSED=1
+export XL_NETWORK_IMPL=cuda XL_RADIAL_REUSE=0
+export XL_DETERMINISTIC=1 XL_ACCUM64=1
+unset XL_MP_CUDA_SKIP
+```
+
+* `XL_DETERMINISTIC=1` orders edges by receiver, sender, then integer
+  periodic shift at graph bind time. R0 reverse uses 16 lanes per edge.
+  The R1 fused reverse keeps its source-owned traversal and explicitly
+  orders the warp and block sums. Atom forces use an FP64 warp gather
+  over the two CSR lists. Periodic self-images cancel in this gather
+  and still contribute to stress. Stress uses a fixed eight tiles per
+  crystal and a second FP64 reduction, independent of the batch average.
+* `XL_ACCUM64=1` retains FP32 products and accumulates the R0 coordinate
+  gradient and R1 reverse contractions in FP64. Source adjoints are
+  rounded back to FP32 on output. Forward activations, radial projections
+  and cuBLAS precision stay unchanged. The JIT cache key incorporates the
+  specialized reverse source.
+
+Use the segmented network API above, with a complete directed graph.
+Keep these settings fixed for the lifetime of the worker. Check repeated
+energy, forces and stress on identical geometry and hardware, then measure
+errors against a common reference. Changing graph membership, GPU targets,
+batch shapes or optimizer trajectories can still change results.
 
 ## P0/P1 Kokkos baseline
 

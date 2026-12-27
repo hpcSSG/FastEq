@@ -93,6 +93,8 @@ def load_model(model, backend, cache_dir):
     if radial_mode == "network":
         info["radial_mode"] = radial_mode
         info["network_impl"] = calculator.fasteq_network.impl
+    info.update(ordered=os.getenv("XL_DETERMINISTIC","0") == "1",
+                accum64=os.getenv("XL_ACCUM64","0") == "1")
     return calculator, info
 
 
@@ -103,6 +105,7 @@ class SegmentedMACE:
         from symmetrix import family_registry
 
         self.calculator = calculator
+        self.ordered = os.getenv("XL_DETERMINISTIC","0") == "1"
         self.ev = calculator.evaluator
         family = calculator._resolved_family_entry()
         self.prepare, _ = family_registry.require_surface(family, self.ev, "prepared")
@@ -127,7 +130,12 @@ class SegmentedMACE:
         i, j, shifts = raw[:m], raw[m:2*m], raw[2*m:]
         if min(i.min(), j.min()) < 0 or max(i.max(), j.max()) >= n:
             raise ValueError("COO index outside batch")
-        if (i[1:] < i[:-1]).any():
+        if self.ordered:
+            sx, sy, sz = shifts.reshape(-1,3).T
+            perm = np.lexsort((sz,sy,sx,j,i))
+            i, j = i[perm], j[perm]
+            shifts = shifts.reshape(-1,3)[perm].reshape(-1)
+        elif (i[1:] < i[:-1]).any():
             order = np.argsort(i, kind="stable")
             i, j = i[order], j[order]
             shifts = shifts.reshape(-1, 3)[order].reshape(-1)

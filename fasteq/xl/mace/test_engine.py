@@ -53,6 +53,26 @@ class TestGraph(unittest.TestCase):
         self.ev._update_factorized_segment_cells.assert_called_once()
         self.assertEqual((self.graph.calls, self.graph.builds), (2, 1))
 
+    def test_ordered_bind_preserves_periodic_images_across_permutations(self):
+        # Receiver 0 has one self-image and two images of sender 1.
+        edges = np.array([
+            [0, 0, 0, 0, 1],
+            [0, 1, -1, 0, 0],
+            [0, 1, 0, 0, 0],
+            [1, 0, 1, 0, 0],
+            [2, 2, 0, -1, 0],
+        ], dtype=np.int32)
+        self.graph.ordered = True
+        for order in ([2, 1, 0, 3, 4], [4, 2, 0, 3, 1]):
+            rows = edges[order]
+            raw = np.concatenate((rows[:, 0], rows[:, 1], rows[:, 2:].ravel()))
+            self.graph.bind(self.x, self.cells, self.sizes, self.z, raw)
+            np.testing.assert_array_equal(self.graph.i, edges[:, 0])
+            np.testing.assert_array_equal(self.graph.j, edges[:, 1])
+            shifts = self.ev._prepare_factorized_segment_geometry.call_args.args[2]
+            np.testing.assert_array_equal(shifts, edges[:, 2:].ravel())
+            np.testing.assert_array_equal(self.graph.edge_ptr, [0, 4, 5])
+
     def test_network_dispatch_uses_bound_edge_count(self):
         dispatch = self.calc.fasteq_network = Mock()
         dispatch.compute.side_effect = lambda fn, gen, xyz, edges: fn(gen, xyz)

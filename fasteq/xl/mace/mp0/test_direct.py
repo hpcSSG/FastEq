@@ -45,6 +45,43 @@ class TestDirect(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported R1 mode"):
             renderer.render("unrecognized", "unknown")
 
+    def test_reverse_precision_requires_validated_source(self):
+        self.assertEqual(renderer._reverse_precision("plain", False, False), "plain")
+        for ordered, mixed in [(True, False), (False, True), (True, True)]:
+            with self.assertRaisesRegex(ValueError, "tile=32"):
+                renderer._reverse_precision("other schedule", ordered, mixed)
+
+    @unittest.skipUnless(NATIVE, "Set FASTEQ_MP0_NATIVE_SOURCE to the original direct module.cu")
+    def test_reverse_precision_variants(self):
+        calc, attempt, plan = self._direct_inputs()
+        with patch.dict(os.environ, clear=True, XL_RADIAL="network", XL_R1_TILE="32"):
+            base = renderer.customize(calc, attempt, plan)
+            native_sha = "cc8eaede37fb35f0c53efb883e742f25918d847b47d84c951ae0f9216ac8cf45"
+            self.assertEqual(renderer.digest(base.source.encode()), native_sha)
+            first = "void symmetrix_factorized_reverse_fused_v2("
+            original_forward = base.source.split(first, 1)[0]
+            hashes = set()
+            for ordered in ("0", "1"):
+                for mixed in ("0", "1"):
+                    os.environ.update(XL_DETERMINISTIC=ordered, XL_ACCUM64=mixed)
+                    result = renderer.customize(calc, attempt, plan)
+                    if ordered == mixed == "0":
+                        self.assertEqual(result, base)
+                    digest = result.arguments["build"]["fasteq_r1"]["source_sha"]
+                    self.assertEqual(digest, renderer.digest(result.source.encode()))
+                    hashes.add(digest)
+                    prefix, reverse = result.source.split(first, 1)
+                    self.assertTrue(prefix.endswith(original_forward))
+                    reverse = reverse.split('\nextern "C"', 1)[0]
+                    self.assertNotIn("atomic", reverse)
+                    self.assertEqual("double accum0=" in reverse, mixed == "1")
+                    self.assertEqual("double force[3][4][Tile]" in reverse, mixed == "1")
+                    self.assertEqual(reverse.count("__fmul_rn("), 340 if mixed == "1" else 0)
+            self.assertEqual(len(hashes), 4)
+            os.environ["XL_ACCUM64"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "XL_ACCUM64"):
+                renderer.customize(calc, attempt, plan)
+
     def test_native_attempt_unchanged(self):
         attempt = object()
         self.assertIs(renderer.customize(object(), attempt, None), attempt)

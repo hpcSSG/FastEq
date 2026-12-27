@@ -439,6 +439,77 @@ __device__ __forceinline__ void fe_network_reverse(
     return src + '\nextern "C" __global__ void fasteq_network_v1() {}\n'
 
 
+
+def _reverse_precision(src, ordered, mixed):
+    """Specialize the source-owned fused reverse only, for the MP-0 network.
+
+    Each block owns one source at a time and visits its presorted source-edge
+    list in order. One thread owns each of 128 channels. Lane zero of each
+    warp writes a separate partial and a single lane merges all four. The
+    graph builder must provide stable edge numbers and stable source lists.
+    """
+    if not (ordered or mixed):
+        return src
+    require(digest(src.encode()) ==
+            "cc8eaede37fb35f0c53efb883e742f25918d847b47d84c951ae0f9216ac8cf45",
+            "reverse precision options require the MP-0 network R1 tile=32")
+    begin = src.index("void symmetrix_factorized_reverse_fused_v2(")
+    end = src.index('\nextern "C"', begin)
+    block = src[begin:end]
+    require("atomic" not in block and "source_args.source_edges[scheduled]" in block
+            and "source_index += gridDim.x" in block and "slot<count" in block
+            and "const int channel=threadIdx.x" in block, "unexpected R1 ownership")
+    dtype = "double" if mixed else "float"
+    add = "__dadd_rn" if mixed else "__fadd_rn"
+    if mixed:
+        # Accumulate each reduction in double. Keep both operands of each
+        # product in float, rounding intermediate dot products at the next
+        # multiplication. Final source adjoints use the original float ABI.
+        for old, new, count in [
+            ("__shared__ Scalar force[", "__shared__ double force[", 1),
+            ("Scalar local_force_", "double local_force_", 3),
+            ("float accum0=", "double accum0=", 1),
+            ("float source_grad_0=", "double source_grad_0=", 1),
+            ("Scalar radial_force =", "double radial_force =", 1),
+            ("Scalar angular_", "double angular_", 16),
+            ("float dot = 0;", "double dot = 0;", 22),
+            ("float dr", "double dr", 10),
+        ]:
+            block = rep(block, old, new, count)
+        # CG terms with multiple coefficients: keep each coefficient
+        # multiplication FP32 and sum before converting for the next dot.
+        block = rep(block, "const float t", "const double t", 76)
+        block, count = re.subn(
+            r"\(([-+0-9.eE]+f) \* (receiver_adj\[\d+\])\)",
+            r"double(__fmul_rn(\1,\2))", block)
+        require(count == 86, "expected 86 FP32 CG products")
+        block, count = re.subn(
+            r"(\b(?:dot|angular_\d+|source_grad_\d|dr\d|radial_force|local_force_[xyz]))"
+            r"\s*\+=\s*([\w\[\]]+)\s*\*\s*([\w\[\]]+);",
+            r"\1 += double(__fmul_rn(float(\2),float(\3)));", block)
+        require(count == 76 + 76 + 22 + 22 + 10 + 48,
+                "unexpected reverse contractions")
+    # Explicit round-to-nearest additions keep the finite reduction tree
+    # independent of reassociation and FMA contraction in the caller.
+    for axis in "xyz":
+        v = "local_force_" + axis
+        shuffle = "__shfl_down_sync(0xffffffffu, " + v + ", offset, 32)"
+        block = rep(block, f"{v} += {shuffle};", f"{v} = {add}({v}, {shuffle});")
+    block = rep(block,
+                "const float sum=(force[k][0][slot]+force[k][2][slot])\n"
+                "                                   +(force[k][1][slot]+force[k][3][slot]);",
+                f"const {dtype} sum={add}({add}(force[k][0][slot],force[k][2][slot]),"
+                f"{add}(force[k][1][slot],force[k][3][slot]));")
+    for j, offset in enumerate(("", "+128", "+256", "+384")):
+        block = rep(block, f"accum{j}+=source_grad_{j};",
+                    f"accum{j}={add}(accum{j},source_grad_{j});")
+        dest = f"source_adjoint[base{offset}]"
+        block = rep(block, f"{dest}+=accum{j};",
+                    f"{dest}=float({add}({dtype}({dest}),accum{j}));")
+    marker = f"// FastEq-XL reverse: ordered={int(ordered)} accum64={int(mixed)}\n"
+    return marker + src[:begin] + block + src[end:]
+
+
 def customize(instance, attempt, plan):
     mode = getattr(instance, "fasteq_r1_mode", None)
     if mode is None:
@@ -461,6 +532,11 @@ def customize(instance, attempt, plan):
     network = os.environ.get("XL_RADIAL", "spline") == "network"
     if network:
         source = network_source(source)
+    ordered = os.environ.get("XL_DETERMINISTIC", "0")
+    mixed = os.environ.get("XL_ACCUM64", "0")
+    require(ordered in ("0", "1") and mixed in ("0", "1"),
+            "XL_DETERMINISTIC and XL_ACCUM64 must each be 0 or 1")
+    source = _reverse_precision(source, ordered == "1", mixed == "1")
     identity = dict(
         backend="fasteq.xl.mace.direct",
         git=REV,
