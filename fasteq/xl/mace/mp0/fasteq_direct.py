@@ -404,6 +404,41 @@ def tile_source(src):
     return result
 
 
+def network_source(src):
+    """Add the MP-0 per-edge R1 packet variant to a pinned direct module."""
+    source_id = digest(src.encode())
+    require(source_id in (TILED_SHA, HORNER_SHA), "expected the validated R1 kernel")
+    index = "edges[j_edge]" if source_id == TILED_SHA else "edge"
+    # Ordinary packets have positive interval counts. Only the scoped
+    # network dispatcher supplies the alternative [2, E, 1280] layout.
+    check = "    const Scalar local_radius ="
+    src = rep(src, check, "    if (!radial.intervals) return EvaluationPoint{0,0,0,0};\n" + check)
+    original = "fe_cubic(args->radial,edge_type,point,p*128+channel)"
+    src = rep(src, original,
+              "args->radial.intervals ? " + original + " : "
+              "static_cast<const float*>(args->radial.coefficients)"
+              "[std::size_t(edge)*1280+p*128+channel]")
+    pos = src.index('__device__ __forceinline__ float fe_cubic(')
+    src = src[:pos] + r'''
+__device__ __forceinline__ void fe_network_reverse(
+    const SymmetrixJitCudaRadialSplineV2& radial, int edge_type,
+    const EvaluationPoint& point, std::size_t edge, std::size_t count,
+    int function, float& value, float& derivative) {
+    if (radial.intervals) {
+        fe_cubic(radial,edge_type,point,function,value,derivative);
+        return;
+    }
+    const float* values = static_cast<const float*>(radial.coefficients);
+    value = values[edge*1280 + function];
+    derivative = values[(count+edge)*1280 + function];
+}
+''' + src[pos:]
+    src = rep(src, "fe_cubic(edge_args.radial,edge_type,point,",
+              f"fe_network_reverse(edge_args.radial,edge_type,point,{index},edge_args.num_edges,", 10)
+    # The host checks this symbol before passing a per-edge buffer to NVRTC.
+    return src + '\nextern "C" __global__ void fasteq_network_v1() {}\n'
+
+
 def customize(instance, attempt, plan):
     mode = getattr(instance, "fasteq_r1_mode", None)
     if mode is None:
@@ -423,6 +458,9 @@ def customize(instance, attempt, plan):
     require(width in ("0", "32"), "XL_R1_TILE must be 0 or 32")
     if width == "32":
         source = tile_source(source)
+    network = os.environ.get("XL_RADIAL", "spline") == "network"
+    if network:
+        source = network_source(source)
     identity = dict(
         backend="fasteq.xl.mace.direct",
         git=REV,
@@ -431,6 +469,8 @@ def customize(instance, attempt, plan):
         source_sha=digest(source.encode()),
     )
     args = dict(attempt.arguments)
+    if network:
+        identity["network"] = True
     args["build"] = dict(args["build"], fasteq_r1=identity)
     instance.fasteq_r1_info = identity
     return replace(attempt, source=source, arguments=args)

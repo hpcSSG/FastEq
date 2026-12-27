@@ -51,6 +51,14 @@ def describe():
 
 def load_model(model, backend, cache_dir):
     """Construct a single frozen calculator in a dedicated service process."""
+    radial_mode = os.environ.get("XL_RADIAL", "spline")
+    if radial_mode not in ("spline", "network"):
+        raise ValueError("XL_RADIAL must be spline or network")
+    if radial_mode == "network" and (
+        backend != "horner" or os.environ.get("XL_MP_CUDA", "1") != "1"
+        or os.environ.get("XL_MP_CUDA_SKIP")
+    ):
+        raise ValueError("Network radials require the full MP-0 direct CUDA Horner profile")
     if __package__:
         from .model_cache import cached_xl_model
     else:
@@ -73,9 +81,18 @@ def load_model(model, backend, cache_dir):
             and evaluator.factorized_execution_profile == "direct_fixed_weight"):
         raise ValueError("Expected a residual MP-0 model with direct fixed-weight execution")
     module = Path(calculator.jit_artifact_path).parent / "module.cu"
+    if radial_mode == "network":
+        if __package__:
+            from .mp0.network_dispatch import NetworkDispatch
+        else:
+            from mp0.network_dispatch import NetworkDispatch
+        calculator.fasteq_network = NetworkDispatch(model, calculator)
     info = dict(protocol=PROTOCOL, sha=_digest(module), backend=backend,
                 graph="segmented_coo", cutoff=float(calculator.cutoff), pid=os.getpid(),
                 init_s=time.perf_counter() - start, jit_origin=calculator.jit_origin, cache=stats)
+    if radial_mode == "network":
+        info["radial_mode"] = radial_mode
+        info["network_impl"] = calculator.fasteq_network.impl
     return calculator, info
 
 
@@ -145,7 +162,11 @@ class SegmentedMACE:
             raise ValueError("New topology required for this batch")
         else:
             self.ev._update_factorized_segment_cells(self.generation, cells.reshape(-1))
-        self.compute(self.generation, x.reshape(-1))
+        network = getattr(self.calculator, "fasteq_network", None)
+        if network is None:
+            self.compute(self.generation, x.reshape(-1))
+        else:
+            network.compute(self.compute, self.generation, x.reshape(-1), len(self.i))
         node_energy = getattr(self.ev, "_node_energies", None)
         values = node_energy(n) if callable(node_energy) else self.ev.node_energies
         energy = np.add.reduceat(np.asarray(values, dtype=np.float64)[:n], self.ptr[:-1])

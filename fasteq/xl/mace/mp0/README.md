@@ -29,6 +29,9 @@ git -C "$XL_SRC" apply "$mp/mp-cuda.patch"
 # Optional A1 GEMM with direct reads and writes on the MP-0 activation layout.
 git -C "$XL_SRC" apply --check "$mp/mp-a1.patch"
 git -C "$XL_SRC" apply "$mp/mp-a1.patch"
+# Optional direct R0 and R1 MLPs for SegmentedMACE. Apply after mp-a1.patch.
+git -C "$XL_SRC" apply --check "$mp/mp-exact.patch"
+git -C "$XL_SRC" apply "$mp/mp-exact.patch"
 CUDA_HOME=/usr/local/cuda-12.8 bash "$mp/build_native.sh" "$XL_SRC" "$OUT"
 python "$mp/prepare_frontend.py" --output "$OUT/frontend"
 export PYTHONPATH="$OUT/frontend:$OUT/backend${PYTHONPATH:+:$PYTHONPATH}"
@@ -82,6 +85,116 @@ MP-0 topology and an XL interpreter with PyTorch and CUPTI.
 
 ```bash
 python "$mp/check_kokkos.py" /path/to/mp.json /path/to/coo.npz --cuda
+```
+
+## Evaluating R0 and R1 without radial interpolation
+
+The default is `XL_RADIAL=spline`. To evaluate the two radial networks at
+the current edge distances, rebuild the extension with `mp-exact.patch`
+and refresh the frontend. Use the segmented engine in `../engine.py`.
+The standalone ASE calculator shown above does not register this callback.
+Set the variables before constructing the calculator in a dedicated process.
+
+```bash
+export XL_RADIAL=network XL_MP_CUDA=1 XL_R1_TILE=32 XL_A1_FUSED=1
+export XL_NETWORK_IMPL=triton  # or torch for the plain PyTorch implementation
+unset XL_MP_CUDA_SKIP
+```
+
+With the MACE directory on the Python path, use the same segmented API as
+for a spline evaluation. The graph holds directed edges and integer periodic
+offsets. Only reuse its topology while it is valid.
+
+```python
+import torch
+from engine import SegmentedMACE, load_model
+
+torch.backends.cuda.matmul.allow_tf32 = False
+calc, info = load_model("mp.json", "horner", "cache")
+assert info["radial_mode"] == "network"
+engine = SegmentedMACE(calc)
+energy, forces, stress = engine.evaluate(x, cells, (sizes, numbers, raw))
+assert calc.fasteq_network.calls == 1
+```
+
+Both modes require the complete FP32 direct graph, at least one edge and
+the original MP-0 medium export with compact radial weights. The network
+mode requires CUDA PyTorch. The default implementation is `torch`. The
+`triton` implementation also requires Triton and folds the R0 output
+projection, H0 and A0 per species. Tested on H100 with PyTorch 2.7 and
+Triton 3.3. Set TF32 off in the evaluator process for accuracy tests.
+
+The native dispatcher borrows distances and sender types on the XL stream.
+The Bessel basis and polynomial cutoff feed two MLPs. Each layer propagates
+both values and their distance derivatives. The forward and reverse kernels
+read these tensors in the original edge order. A scoped callback checks
+the graph, stream and completion of all four stages on each call. The
+loader may still construct the standard spline tables. Network evaluations
+bypass their interpolation. The new R1 source uses a separate JIT key.
+
+Allow at least 14,336 bytes per directed edge for FP32 values and derivatives
+of 512 R0 and 1,280 R1 channels, plus temporary buffers and the XL working
+set. Reduce the edge count per batch if memory is tight. This option targets
+fixed-geometry accuracy checks. FP32 reductions and independent relaxation
+trajectories can still differ from mace-torch.
+
+## Fused direct radial kernels
+
+Start with the same segmented CUDA engine and the `mp-exact.patch` build
+above. An existing network-capable extension and frontend can be reused.
+Run from a source checkout with PyTorch, a compatible host compiler and
+`nvcc` on PATH. Set these variables before starting the worker.
+
+```bash
+export XL_RADIAL=network XL_MP_CUDA=1 XL_R1_TILE=32 XL_A1_FUSED=1
+export XL_NETWORK_IMPL=cuda
+unset XL_MP_CUDA_SKIP
+```
+
+| Setting | Behavior |
+|---|---|
+| `XL_NETWORK_IMPL=cuda` | Compile a fixed CUDA template with 32 edges per hidden block, 64 × 128 projection blocks and 4 × 8 thread tiles. |
+| `XL_NETWORK_IMPL=uniform1d` | Generate the inner FMA sequences using FastEq LARS and select a tile per edge-count bucket. |
+| `XL_RADIAL_TUNE=0` | Use Uniform1D with the same fixed tiles as CUDA. The default is 1. |
+| `XL_RADIAL_REUSE=1` | Try exact, within-call sharing for repeated geometries on either fused backend. Off by default. |
+| `XL_RADIAL_CACHE` | Private compiled kernels and tuning records, default `~/.cache/fasteq/mp0_radial`. |
+
+The shared hidden kernel evaluates the FP64 Bessel basis and the cutoff
+once per edge, then both FP32 MLPs with analytic distance derivatives.
+Value and tangent pairs live in shared memory between layers. The final
+kernel projects both networks on one grid. R0 groups by sender species
+using GPU counts, offsets and row indices. R1 uses contiguous input rows.
+Both results go back into XL's original directed-edge order on its stream.
+Only the two final projection tensors and the last hidden activations
+need GPU allocations of order edges times channels. Routing uses a small
+integer workspace. There is no TF32, spline evaluation or gradient tape
+in these radial kernels.
+
+The generator calls `LARSUniform1DScheduler` for each outer product at
+fixed reduction index, with the uniform scalar set to one. The dot-product
+reduction order stays fixed. The activation, derivative, grouping, and
+packing logic are CUDA templates. Uniform1D uses the project's
+`select_best` and `benchmark_sizes` on six tile configurations. A bucket
+is tuned on its first actual input, with upper bounds of 8192, 32768,
+98304 and 262144 directed edges followed by the largest bucket. Tuning
+includes routing, both fused kernels and temporary allocations. Cache
+entries depend on the source, GPU, toolchain and configuration. If the
+engine is copied outside this tree, set `FASTEQ_ROOT` to the directory
+containing `ops/auto_schedule`. Cold compilation can dominate short runs.
+
+For at least 8192 edges, the reuse option checks exact FP64 distances.
+If no more than one quarter of the rows have distinct distances it also
+checks sender types. At most one quarter distinct pairs triggers a compact
+evaluation and a vectorized CUDA expansion to both full value/tangent
+tensors. No distance binning or cross-step caching is involved. The unique
+operations synchronize with the host. Keep this option disabled on ordinary
+relaxation batches unless profiling shows frequent, exact repeats.
+
+Test the generator and all six CUDA variants from the FastEq checkout.
+
+```bash
+python fasteq/xl/mace/mp0/test_radial_codegen.py
+python fasteq/xl/mace/mp0/check_fused.py /path/to/mp.json
 ```
 
 ## P0/P1 Kokkos baseline
