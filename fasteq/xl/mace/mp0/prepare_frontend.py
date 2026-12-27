@@ -15,6 +15,8 @@ class FastEqSymmetrix(Symmetrix):
     def __init__(self, model_file, *, fasteq_r1_mode="horner", **kwargs):
         if fasteq_r1_mode != "horner":
             raise ValueError("Only the MP-0 Horner profile is supported")
+        from .fasteq_direct import configure_tile32
+        configure_tile32()
         self.fasteq_r1_mode = fasteq_r1_mode
         for name, value in dict(execution_pipeline="whole-module", streamed_edges="direct",
                                 dtype="float32", execution_profile="speed").items():

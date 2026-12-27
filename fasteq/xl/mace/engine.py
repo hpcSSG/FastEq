@@ -51,50 +51,28 @@ def describe():
 
 def load_model(model, backend, cache_dir):
     """Construct a single frozen calculator in a dedicated service process."""
-    radial_mode = os.environ.get("XL_RADIAL", "spline")
-    if radial_mode not in ("spline", "network"):
-        raise ValueError("XL_RADIAL must be spline or network")
-    if radial_mode == "network" and (
-        backend != "horner" or os.environ.get("XL_MP_CUDA", "1") != "1"
-        or os.environ.get("XL_MP_CUDA_SKIP")
-    ):
-        raise ValueError("Network radials require the full MP-0 direct CUDA Horner profile")
     if __package__:
         from .model_cache import cached_xl_model
     else:
         from model_cache import cached_xl_model
 
     start = time.perf_counter()
-    xl = _load_xl()
+    if backend != "horner":
+        raise ValueError("Only the FastEq XL Horner Tile32 backend is supported")
+    _load_xl()
     options = dict(dtype="float32", execution_pipeline="whole-module",
                    streamed_edges="direct", execution_profile="speed", neighbor_skin=0.0001)
     with cached_xl_model(model, cache_dir) as stats:
-        if backend == "horner":
-            from symmetrix.calculator import FastEqSymmetrix
-            calculator = FastEqSymmetrix(str(model), fasteq_r1_mode="horner", **options)
-        elif backend == "native":
-            calculator = xl.Symmetrix(str(model), **options)
-        else:
-            raise ValueError(f"Unknown backend {backend}")
+        from symmetrix.calculator import FastEqSymmetrix
+        calculator = FastEqSymmetrix(str(model), **options)
     evaluator = calculator.evaluator
     if not (evaluator.first_interaction_residual
             and evaluator.factorized_execution_profile == "direct_fixed_weight"):
         raise ValueError("Expected a residual MP-0 model with direct fixed-weight execution")
     module = Path(calculator.jit_artifact_path).parent / "module.cu"
-    if radial_mode == "network":
-        if __package__:
-            from .mp0.network_dispatch import NetworkDispatch
-        else:
-            from mp0.network_dispatch import NetworkDispatch
-        calculator.fasteq_network = NetworkDispatch(model, calculator)
-    info = dict(protocol=PROTOCOL, sha=_digest(module), backend=backend,
+    info = dict(protocol=PROTOCOL, sha=_digest(module), backend=backend, tile=32,
                 graph="segmented_coo", cutoff=float(calculator.cutoff), pid=os.getpid(),
                 init_s=time.perf_counter() - start, jit_origin=calculator.jit_origin, cache=stats)
-    if radial_mode == "network":
-        info["radial_mode"] = radial_mode
-        info["network_impl"] = calculator.fasteq_network.impl
-    info.update(ordered=os.getenv("XL_DETERMINISTIC","0") == "1",
-                accum64=os.getenv("XL_ACCUM64","0") == "1")
     return calculator, info
 
 
@@ -105,7 +83,6 @@ class SegmentedMACE:
         from symmetrix import family_registry
 
         self.calculator = calculator
-        self.ordered = os.getenv("XL_DETERMINISTIC","0") == "1"
         self.ev = calculator.evaluator
         family = calculator._resolved_family_entry()
         self.prepare, _ = family_registry.require_surface(family, self.ev, "prepared")
@@ -130,12 +107,7 @@ class SegmentedMACE:
         i, j, shifts = raw[:m], raw[m:2*m], raw[2*m:]
         if min(i.min(), j.min()) < 0 or max(i.max(), j.max()) >= n:
             raise ValueError("COO index outside batch")
-        if self.ordered:
-            sx, sy, sz = shifts.reshape(-1,3).T
-            perm = np.lexsort((sz,sy,sx,j,i))
-            i, j = i[perm], j[perm]
-            shifts = shifts.reshape(-1,3)[perm].reshape(-1)
-        elif (i[1:] < i[:-1]).any():
+        if (i[1:] < i[:-1]).any():
             order = np.argsort(i, kind="stable")
             i, j = i[order], j[order]
             shifts = shifts.reshape(-1, 3)[order].reshape(-1)
@@ -170,11 +142,7 @@ class SegmentedMACE:
             raise ValueError("New topology required for this batch")
         else:
             self.ev._update_factorized_segment_cells(self.generation, cells.reshape(-1))
-        network = getattr(self.calculator, "fasteq_network", None)
-        if network is None:
-            self.compute(self.generation, x.reshape(-1))
-        else:
-            network.compute(self.compute, self.generation, x.reshape(-1), len(self.i))
+        self.compute(self.generation, x.reshape(-1))
         node_energy = getattr(self.ev, "_node_energies", None)
         values = node_energy(n) if callable(node_energy) else self.ev.node_energies
         energy = np.add.reduceat(np.asarray(values, dtype=np.float64)[:n], self.ptr[:-1])
@@ -222,7 +190,7 @@ def main():
     parser.add_argument("--describe", action="store_true")
     parser.add_argument("--fd", type=int)
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--backend", choices=("native", "horner"), default="horner")
+    parser.add_argument("--backend", choices=("horner",), default="horner")
     parser.add_argument("--cache-dir", type=Path)
     args = parser.parse_args()
     if args.describe:

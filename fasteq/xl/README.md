@@ -6,15 +6,13 @@ layout. Choose the adapter that matches the checkpoint and import it directly.
 
 | Model | Entry point | Fused work |
 | --- | --- | --- |
-| [MACE-OFF23 / OMAT-0 medium](mace/README.md) | `fasteq.xl.mace.install_grouped(session, "off")` or `"omat"` | Symmetrix-XL R1 radial splines, channelwise tensor product and receiver aggregation |
+| [MACE-MP-0 medium](mace/README.md) | FastEqSymmetrix | CUDA Tile32 R1 reverse, Horner splines and fused A1 GEMM |
 | [SevenNet-0](sevennet/README.md) | `fasteq.xl.sevennet.install(calc)` | Five convolutions with radial tables, channelwise tensor products and receiver aggregation |
 | [Prophet-OAME-MBD](prophet/README.md) | `fasteq.xl.prophet.install(model)` | Channelwise tensor product with dynamic edge weights and message aggregation on both cutoff branches |
 | [NequIP-OAM-M 0.2](nequip/README.md) | `fasteq.xl.nequip.install(model)` | Cubic radial interpolation, channelwise tensor product and message aggregation |
 | [Allegro-OAM-M 0.2](allegro/README.md) | `fasteq.xl.allegro.install(model)` | Dynamic environment weighting, center reduction, normalization and edge tensor product |
 
-MACE replaces two stages of a prepared Symmetrix-XL session. Its optional
-[EquiLinear adapter](mace/equilinear/README.md) also dispatches A0 and A1
-matrix products. SevenNet takes a calculator. Prophet returns the number of
+MACE uses a dedicated Symmetrix-XL process. SevenNet takes a calculator. Prophet returns the number of
 replaced convolutions. NequIP and Allegro return the model. Import only the
 adapter you need. The model dependencies differ.
 The linked instructions cover model setup, graph layout and numerical checks.

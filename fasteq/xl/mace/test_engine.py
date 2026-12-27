@@ -21,7 +21,7 @@ class TestGraph(unittest.TestCase):
         self.ev._reduce_segmented_stress.return_value = np.arange(18)
         self.ev.factorized_jit_forward_launch_count = 0
         self.ev.factorized_jit_reverse_launch_count = 0
-        self.calc = Mock(evaluator=self.ev, fasteq_network=None)
+        self.calc = Mock(evaluator=self.ev)
         self.prepare = Mock(return_value=5)
         self.compute = Mock(side_effect=self.step)
         registry = Mock()
@@ -52,47 +52,6 @@ class TestGraph(unittest.TestCase):
         self.graph.evaluate(self.x, self.cells * 1.001)
         self.ev._update_factorized_segment_cells.assert_called_once()
         self.assertEqual((self.graph.calls, self.graph.builds), (2, 1))
-
-    def test_ordered_bind_preserves_periodic_images_across_permutations(self):
-        # Receiver 0 has one self-image and two images of sender 1.
-        edges = np.array([
-            [0, 0, 0, 0, 1],
-            [0, 1, -1, 0, 0],
-            [0, 1, 0, 0, 0],
-            [1, 0, 1, 0, 0],
-            [2, 2, 0, -1, 0],
-        ], dtype=np.int32)
-        self.graph.ordered = True
-        for order in ([2, 1, 0, 3, 4], [4, 2, 0, 3, 1]):
-            rows = edges[order]
-            raw = np.concatenate((rows[:, 0], rows[:, 1], rows[:, 2:].ravel()))
-            self.graph.bind(self.x, self.cells, self.sizes, self.z, raw)
-            np.testing.assert_array_equal(self.graph.i, edges[:, 0])
-            np.testing.assert_array_equal(self.graph.j, edges[:, 1])
-            shifts = self.ev._prepare_factorized_segment_geometry.call_args.args[2]
-            np.testing.assert_array_equal(shifts, edges[:, 2:].ravel())
-            np.testing.assert_array_equal(self.graph.edge_ptr, [0, 4, 5])
-
-    def test_network_dispatch_uses_bound_edge_count(self):
-        dispatch = self.calc.fasteq_network = Mock()
-        dispatch.compute.side_effect = lambda fn, gen, xyz, edges: fn(gen, xyz)
-        self.graph.evaluate(self.x, self.cells, (self.sizes, self.z, self.record))
-        self.graph.evaluate(self.x + 0.001, self.cells)
-        self.assertEqual(dispatch.compute.call_count, 2)
-        for call in dispatch.compute.call_args_list:
-            fn, generation, positions, edges = call.args
-            self.assertIs(fn, self.compute)
-            self.assertEqual((generation, edges), (5, 3))
-            self.assertEqual(positions.shape, (9,))
-        self.assertEqual((self.graph.calls, self.graph.builds), (2, 1))
-
-    def test_network_rejects_unsupported_modes_before_loading(self):
-        for mode, backend, cuda in (("unknown", "horner", "1"),
-                                    ("network", "native", "1"),
-                                    ("network", "horner", "0")):
-            with patch.dict("os.environ", XL_RADIAL=mode, XL_MP_CUDA=cuda):
-                with self.assertRaises(ValueError):
-                    engine.load_model("unused", backend, "unused")
 
     def test_invalid_graphs_do_not_reach_native_code(self):
         with self.assertRaises(ValueError):

@@ -320,7 +320,7 @@ def render(src, mode="horner"):
         digest(result.encode()) == HORNER_SHA,
         "generated Horner source does not match the validated module",
     )
-    return result
+    return tile_source(result)
 
 
 def tile_source(src):
@@ -404,110 +404,17 @@ def tile_source(src):
     return result
 
 
-def network_source(src):
-    """Add the MP-0 per-edge R1 packet variant to a pinned direct module."""
-    source_id = digest(src.encode())
-    require(source_id in (TILED_SHA, HORNER_SHA), "expected the validated R1 kernel")
-    index = "edges[j_edge]" if source_id == TILED_SHA else "edge"
-    # Ordinary packets have positive interval counts. Only the scoped
-    # network dispatcher supplies the alternative [2, E, 1280] layout.
-    check = "    const Scalar local_radius ="
-    src = rep(src, check, "    if (!radial.intervals) return EvaluationPoint{0,0,0,0};\n" + check)
-    original = "fe_cubic(args->radial,edge_type,point,p*128+channel)"
-    src = rep(src, original,
-              "args->radial.intervals ? " + original + " : "
-              "static_cast<const float*>(args->radial.coefficients)"
-              "[std::size_t(edge)*1280+p*128+channel]")
-    pos = src.index('__device__ __forceinline__ float fe_cubic(')
-    src = src[:pos] + r'''
-__device__ __forceinline__ void fe_network_reverse(
-    const SymmetrixJitCudaRadialSplineV2& radial, int edge_type,
-    const EvaluationPoint& point, std::size_t edge, std::size_t count,
-    int function, float& value, float& derivative) {
-    if (radial.intervals) {
-        fe_cubic(radial,edge_type,point,function,value,derivative);
-        return;
+def configure_tile32():
+    """Validate the dedicated XL process before initializing its calculator."""
+    required = {
+        "XL_R1_TILE": "32", "XL_RADIAL": "spline", "XL_MP_CUDA": "1",
+        "XL_A1_FUSED": "1", "XL_DETERMINISTIC": "0", "XL_ACCUM64": "0",
     }
-    const float* values = static_cast<const float*>(radial.coefficients);
-    value = values[edge*1280 + function];
-    derivative = values[(count+edge)*1280 + function];
-}
-''' + src[pos:]
-    src = rep(src, "fe_cubic(edge_args.radial,edge_type,point,",
-              f"fe_network_reverse(edge_args.radial,edge_type,point,{index},edge_args.num_edges,", 10)
-    # The host checks this symbol before passing a per-edge buffer to NVRTC.
-    return src + '\nextern "C" __global__ void fasteq_network_v1() {}\n'
-
-
-
-def _reverse_precision(src, ordered, mixed):
-    """Specialize the source-owned fused reverse only, for the MP-0 network.
-
-    Each block owns one source at a time and visits its presorted source-edge
-    list in order. One thread owns each of 128 channels. Lane zero of each
-    warp writes a separate partial and a single lane merges all four. The
-    graph builder must provide stable edge numbers and stable source lists.
-    """
-    if not (ordered or mixed):
-        return src
-    require(digest(src.encode()) ==
-            "cc8eaede37fb35f0c53efb883e742f25918d847b47d84c951ae0f9216ac8cf45",
-            "reverse precision options require the MP-0 network R1 tile=32")
-    begin = src.index("void symmetrix_factorized_reverse_fused_v2(")
-    end = src.index('\nextern "C"', begin)
-    block = src[begin:end]
-    require("atomic" not in block and "source_args.source_edges[scheduled]" in block
-            and "source_index += gridDim.x" in block and "slot<count" in block
-            and "const int channel=threadIdx.x" in block, "unexpected R1 ownership")
-    dtype = "double" if mixed else "float"
-    add = "__dadd_rn" if mixed else "__fadd_rn"
-    if mixed:
-        # Accumulate each reduction in double. Keep both operands of each
-        # product in float, rounding intermediate dot products at the next
-        # multiplication. Final source adjoints use the original float ABI.
-        for old, new, count in [
-            ("__shared__ Scalar force[", "__shared__ double force[", 1),
-            ("Scalar local_force_", "double local_force_", 3),
-            ("float accum0=", "double accum0=", 1),
-            ("float source_grad_0=", "double source_grad_0=", 1),
-            ("Scalar radial_force =", "double radial_force =", 1),
-            ("Scalar angular_", "double angular_", 16),
-            ("float dot = 0;", "double dot = 0;", 22),
-            ("float dr", "double dr", 10),
-        ]:
-            block = rep(block, old, new, count)
-        # CG terms with multiple coefficients: keep each coefficient
-        # multiplication FP32 and sum before converting for the next dot.
-        block = rep(block, "const float t", "const double t", 76)
-        block, count = re.subn(
-            r"\(([-+0-9.eE]+f) \* (receiver_adj\[\d+\])\)",
-            r"double(__fmul_rn(\1,\2))", block)
-        require(count == 86, "expected 86 FP32 CG products")
-        block, count = re.subn(
-            r"(\b(?:dot|angular_\d+|source_grad_\d|dr\d|radial_force|local_force_[xyz]))"
-            r"\s*\+=\s*([\w\[\]]+)\s*\*\s*([\w\[\]]+);",
-            r"\1 += double(__fmul_rn(float(\2),float(\3)));", block)
-        require(count == 76 + 76 + 22 + 22 + 10 + 48,
-                "unexpected reverse contractions")
-    # Explicit round-to-nearest additions keep the finite reduction tree
-    # independent of reassociation and FMA contraction in the caller.
-    for axis in "xyz":
-        v = "local_force_" + axis
-        shuffle = "__shfl_down_sync(0xffffffffu, " + v + ", offset, 32)"
-        block = rep(block, f"{v} += {shuffle};", f"{v} = {add}({v}, {shuffle});")
-    block = rep(block,
-                "const float sum=(force[k][0][slot]+force[k][2][slot])\n"
-                "                                   +(force[k][1][slot]+force[k][3][slot]);",
-                f"const {dtype} sum={add}({add}(force[k][0][slot],force[k][2][slot]),"
-                f"{add}(force[k][1][slot],force[k][3][slot]));")
-    for j, offset in enumerate(("", "+128", "+256", "+384")):
-        block = rep(block, f"accum{j}+=source_grad_{j};",
-                    f"accum{j}={add}(accum{j},source_grad_{j});")
-        dest = f"source_adjoint[base{offset}]"
-        block = rep(block, f"{dest}+=accum{j};",
-                    f"{dest}=float({add}({dtype}({dest}),accum{j}));")
-    marker = f"// FastEq-XL reverse: ordered={int(ordered)} accum64={int(mixed)}\n"
-    return marker + src[:begin] + block + src[end:]
+    for key, value in required.items():
+        require(os.getenv(key, value) == value, f"Tile32 requires {key}={value}")
+    require(not os.getenv("XL_MP_CUDA_SKIP"), "Tile32 requires all CUDA operators")
+    for key, value in required.items():
+        os.environ.setdefault(key, value)
 
 
 def customize(instance, attempt, plan):
@@ -525,18 +432,6 @@ def customize(instance, attempt, plan):
         "only non-alchemical MP residual inference is supported",
     )
     source = render(attempt.source, mode)
-    width = os.environ.get("XL_R1_TILE", "0")
-    require(width in ("0", "32"), "XL_R1_TILE must be 0 or 32")
-    if width == "32":
-        source = tile_source(source)
-    network = os.environ.get("XL_RADIAL", "spline") == "network"
-    if network:
-        source = network_source(source)
-    ordered = os.environ.get("XL_DETERMINISTIC", "0")
-    mixed = os.environ.get("XL_ACCUM64", "0")
-    require(ordered in ("0", "1") and mixed in ("0", "1"),
-            "XL_DETERMINISTIC and XL_ACCUM64 must each be 0 or 1")
-    source = _reverse_precision(source, ordered == "1", mixed == "1")
     identity = dict(
         backend="fasteq.xl.mace.direct",
         git=REV,
@@ -545,8 +440,6 @@ def customize(instance, attempt, plan):
         source_sha=digest(source.encode()),
     )
     args = dict(attempt.arguments)
-    if network:
-        identity["network"] = True
     args["build"] = dict(args["build"], fasteq_r1=identity)
     instance.fasteq_r1_info = identity
     return replace(attempt, source=source, arguments=args)

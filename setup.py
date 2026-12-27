@@ -278,7 +278,6 @@ def main():
                 "src/eqlinear/common/eqlinear_backend_api.h",
                 "src/eqlinear/common/eqlinear_common.h",
             ],
-            "fasteq.xl.mace.equilinear": ["bridge.cpp", "build_bridge.sh"],
         },
         include_package_data=True,
         zip_safe=False,
