@@ -15,9 +15,9 @@ import re
 
 REV = "4ac2b55e4c6165bbcc7d68d20b0d4b50fa2d183c"
 NATIVE_SHA = "98aca97cf5e5a6d1a0006b9fdcd4670bc8ccf64f5220b8614260c6f0c138aa24"
-HORNER_SHA = "9456cbdb45c326a692c250bf7f304dfeec9e72e205a03c99315ccfa9f693b9a4"
+HORNER_SHA = "3a136b950fd9e34197fec5aa45d9315a87983eefc2119aa8ba4167d8df5d0f95"
 
-TILED_SHA = "69e1d6b2dc8d1558b0a40bb45962678782c0e9bf5e644c125d36b7af68a6cb4f"
+TILED_SHA = "5e92f5e3560d55040739797ead42af1343cf9fa7f9bfc74a4a5ceb4273f5c532"
 
 # Positions in the direct renderer's accumulation order. The input digest
 # guards both permutations and all register lifetimes.
@@ -153,11 +153,15 @@ def reverse(terms):
         const float source_0=source_features[channel],source_1=source_features[128+channel];
         const float source_2=source_features[256+channel],source_3=source_features[384+channel];
         float source_grad_0=0,source_grad_1=0,source_grad_2=0,source_grad_3=0;
-        float radial_value[10],radial_derivative[10],receiver_adj[40];
-        #pragma unroll
-        for (int j=0;j<40;++j)
-            receiver_adj[j]=__ldcg(static_cast<const float*>(source_args.output_adjoint)
-                                  +(static_cast<std::size_t>(receiver)*40+j)*128+channel);
+        float radial_value[10],radial_derivative[10];
+        if (receiver != previous_receiver) {
+            const float* adj = static_cast<const float*>(source_args.output_adjoint);
+            // Widen the row index before applying the channel stride.
+            #pragma unroll
+            for (int j=0; j<40; ++j)
+                receiver_adj[j] = adj[static_cast<std::size_t>(receiver*40+j)*128+channel];
+            previous_receiver = receiver;
+        }
     """
         + part
         + """
@@ -220,11 +224,6 @@ def wide_reverse(src):
     )
     for j, slot in enumerate(["", "+128", "+256", "+384"]):
         block = rep(block, "source_values[channel" + slot + "]+=", "accum%d+=" % j)
-    block = rep(
-        block,
-        "__ldcg(static_cast<const float*>(source_args.output_adjoint)",
-        "*(static_cast<const float*>(source_args.output_adjoint)",
-    )
     a = block.index("            if (subgroup == 0) {")
     b = block.index("        for (std::int32_t index = threadIdx.x;", a)
     block = (
@@ -262,16 +261,20 @@ def horner(src):
     value = __fmaf_rn(x, b, c0);
     const float g = __fmaf_rn(x, c3, a);
     derivative = __fmaf_rn(x, g, b);"""
-    # Scope the optimized helper to the imported R1 kernels.
-    a = src.index("    const Scalar c0 = ", src.index("inline void evaluate_radial("))
-    b = src.index("    value = c0", a)
+    # mp-shared.patch materializes one R1 pair with 10 paths x 128 channels.
+    # Keep the original XL helpers generic. Only fe_cubic has this layout.
+    b = src.index("    value = c0", src.index("inline void evaluate_radial("))
     fn = (
         """__device__ __forceinline__ void fe_cubic(
     const SymmetrixJitCudaRadialSplineV2& radial, int edge_type,
     const EvaluationPoint& point, int function, float& value, float& derivative) {
     const float x = point.x;
+    const float* coeff = static_cast<const float*>(radial.coefficients);
+    const float c0 = coeff[(point.interval*4+0)*1280+function];
+    const float c1 = coeff[(point.interval*4+1)*1280+function];
+    const float c2 = coeff[(point.interval*4+2)*1280+function];
+    const float c3 = coeff[(point.interval*4+3)*1280+function];
 """
-        + src[a:b]
         + cubic
         + """
 }
@@ -365,6 +368,9 @@ def tile_source(src):
                         edge_args.radius[edge],gradients[slot]);
             }
             __syncthreads();
+            // Periodic images share the receiver adjoint, never the edge geometry.
+            float receiver_adj[40];
+            int previous_receiver = -1;
             // Each channel still visits edges in the original order.
             #pragma unroll 1
             for (int j_edge=0; j_edge<count; ++j_edge) {

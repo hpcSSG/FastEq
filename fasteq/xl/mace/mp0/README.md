@@ -41,6 +41,18 @@ Use a fresh process with the default settings. The calculator selects the
 standard spline, CUDA operators, fused A1 and 32-edge R1 reverse tiles.
 Conflicting environment overrides raise an error.
 
+The R1 Horner helper uses the single shared pair from `mp-shared.patch`
+and 1280 functions per coefficient (10 paths × 128 channels). Use the
+patched backend above. The reverse kernel caches each channel's 40
+receiver adjoints within a 32-edge tile. Consecutive active periodic
+images of the same receiver reuse those values. Geometry, radial values
+and force updates remain per edge. R0 keeps its sender-specific tables.
+
+When upgrading an existing Tile32 installation with the same native
+patches, rerun `prepare_frontend.py` with a fresh output directory and
+put that directory first on `PYTHONPATH`. The new source digest selects
+a separate JIT artifact.
+
     from symmetrix.calculator import FastEqSymmetrix
     calc = FastEqSymmetrix(model_file)
     atoms.calc = calc

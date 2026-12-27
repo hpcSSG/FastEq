@@ -85,6 +85,24 @@ class TestDirect(unittest.TestCase):
         self.assertEqual(renderer.digest(tiled.source.encode()), renderer.TILED_SHA)
         self.assertEqual(tiled.arguments["build"]["fasteq_r1"]["source_sha"], renderer.TILED_SHA)
 
+        cubic = tiled.source.split("void fe_cubic(", 1)[1].split("}", 1)[0]
+        self.assertNotIn("radial_index(", cubic)
+        for k in range(4):
+            self.assertIn(f"coeff[(point.interval*4+{k})*1280+function]", cubic)
+
+        reverse = tiled.source.split("void symmetrix_factorized_reverse_fused_v2(", 1)[1]
+        reverse = reverse.split('\nextern "C"', 1)[0]
+        # Reset once per tile. Padded edges must never index a negative receiver.
+        tile = reverse.index("for (int origin = first_scheduled;")
+        reset = reverse.index("int previous_receiver = -1;", tile)
+        loop = reverse.index("for (int j_edge=0;", reset)
+        active = reverse.index("if (edge_active)", loop)
+        miss = reverse.index("if (receiver != previous_receiver)", active)
+        load = reverse.index("receiver_adj[j] = adj[", miss)
+        update = reverse.index("previous_receiver = receiver;", load)
+        self.assertLess(update, reverse.index("fe_cubic(edge_args.radial", loop))
+        self.assertEqual(reverse.count("source_args.output_adjoint"), 1)
+
     def test_reject_other_profiles(self):
         for key, value in [("XL_R1_TILE", "0"), ("XL_RADIAL", "network"),
                            ("XL_RADIAL", "spline4096"), ("XL_A1_FUSED", "0"),
