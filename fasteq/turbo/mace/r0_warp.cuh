@@ -2,10 +2,19 @@
 // XL CUDA build. R1 uses the same WarpTile implementation in its NVRTC unit.
 #pragma once
 #include "conv_tile.cuh"
+#include <stdexcept>
 
 namespace xl_cuda {
 
 using ReceiverTile = fasteq_mp0::WarpTile<0>;
+
+inline bool r0_reverse_cache_enabled()
+{
+    const char* flag = std::getenv("XL_R0_REVERSE_CACHE");
+    if (!flag || std::string_view(flag) == "1") return true;
+    if (std::string_view(flag) == "0") return false;
+    throw std::invalid_argument("XL_R0_REVERSE_CACHE must be 0 or 1.");
+}
 
 inline bool use_packed_r0(const R0Args& a, bool reverse)
 {
@@ -76,12 +85,33 @@ struct R0Stage {
     }
 };
 
+// One entry per lane, valid within this warp's tile. The coefficient base
+// identifies both sender species and interval. Even on a hit each edge
+// evaluates its own polynomial and angular factors.
+struct R0SplineCache {
+    const float4* last;
+    float4 scalar[4], higher[4];
+
+    __device__ __forceinline__ void reset() { last = nullptr; }
+
+    __device__ __forceinline__ void load(const float4* base, int lane)
+    {
+        if (last == base) return;
+        last = base;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4* p = base + k * ReceiverTile::pitch + lane;
+            scalar[k] = p[0];
+            higher[k] = p[ReceiverTile::width];
+        }
+    }
+};
+
 // Keep the original forward polynomial order so packing does not change
 // the inputs of the nonlinear M0 contraction.
 __device__ __forceinline__ float4 r0_value(const float4* p, float x, float xx, float xxx)
 {
-    constexpr int pitch = ReceiverTile::pitch;
-    const float4 a = p[0], b = p[pitch], c = p[2 * pitch], d = p[3 * pitch];
+    const float4 a = p[0], b = p[1], c = p[2], d = p[3];
     return make_float4(a.x + b.x*x + c.x*xx + d.x*xxx,
                        a.y + b.y*x + c.y*xx + d.y*xxx,
                        a.z + b.z*x + c.z*xx + d.z*xxx,
@@ -120,13 +150,16 @@ void xl_r0_packed_forward(R0Args a)
         const int len = end - start < Tile::width ? static_cast<int>(end - start) : Tile::width;
         if (lane < len) s.load(a, start + lane, lane);
         __syncwarp();
+        R0SplineCache cache;
+        cache.reset();
         #pragma unroll 1
         for (int i = 0; i < len; ++i) {
             const float4* p = s.coeff[i];
             if (!p) continue;
+            cache.load(p, lane);
             const float x = s.alpha[i], xx = x * x, xxx = xx * x;
-            const float4 scalar = r0_value(p + lane, x, xx, xxx);
-            const float4 higher = r0_value(p + Tile::width + lane, x, xx, xxx);
+            const float4 scalar = r0_value(cache.scalar, x, xx, xxx);
+            const float4 higher = r0_value(cache.higher, x, xx, xxx);
             r0_accumulate(sums[0], scalar, s.y[i][0]);
             #pragma unroll
             for (int j = 0; j < 7; ++j)
@@ -145,10 +178,12 @@ struct R0ReverseStage : R0Stage {
     float unit[3][ReceiverTile::width], force[3][ReceiverTile::width];
 };
 
+template<bool Cache>
 struct R0Reverse {
     const R0Args& a;
     int first;
     float4 scalar, adj[7];
+    R0SplineCache cache;
 
     __device__ __forceinline__ R0Reverse(const R0Args& args, std::size_t n, int lane)
         : a(args)
@@ -161,7 +196,10 @@ struct R0Reverse {
         for (int j = 0; j < 7; ++j) adj[j] = cols.gather(src, j);
     }
 
-    __device__ __forceinline__ void reset() {}
+    __device__ __forceinline__ void reset()
+    {
+        if constexpr (Cache) cache.reset();
+    }
 
     __device__ __forceinline__ void prepare(R0ReverseStage& s, std::int64_t edge, int slot)
     {
@@ -180,8 +218,14 @@ struct R0Reverse {
         if (!p) return;
         const float x = s.alpha[i];
         float4 v0, d0, v, d;
-        ReceiverTile::cubic(p + lane, x, v0, d0);
-        ReceiverTile::cubic(p + ReceiverTile::width + lane, x, v, d);
+        if constexpr (Cache) {
+            cache.load(p, lane);
+            ReceiverTile::cubic<1>(cache.scalar, x, v0, d0);
+            ReceiverTile::cubic<1>(cache.higher, x, v, d);
+        } else {
+            ReceiverTile::cubic(p + lane, x, v0, d0);
+            ReceiverTile::cubic(p + ReceiverTile::width + lane, x, v, d);
+        }
         float dr = r0_dot4(scalar, d0) * s.y[i][0];
         #pragma unroll
         for (int j = 0; j < 7; ++j) {
@@ -204,6 +248,7 @@ struct R0Reverse {
     }
 };
 
+template<bool Cache>
 static __global__ __launch_bounds__(ReceiverTile::threads)
 void xl_r0_packed_reverse(R0Args a)
 {
@@ -214,7 +259,7 @@ void xl_r0_packed_reverse(R0Args a)
     const std::int64_t end = stop < a.num_edges ? stop : a.num_edges;
     if (first >= end) return;
     __shared__ R0ReverseStage stages[Tile::rows];
-    R0Reverse op(a, n, Tile::lane());
+    R0Reverse<Cache> op(a, n, Tile::lane());
     Tile::reverse(op, stages[Tile::row()], first, end);
 }
 

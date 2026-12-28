@@ -14,6 +14,8 @@ struct WarpTile {
     static constexpr int rows = 4;
     static constexpr int threads = width * rows;
     static constexpr int pitch = (Layer == 0 ? 256 : 1280) / 4;
+    // R1 overlaps two edge contractions. R0 keeps seven float4 adjoints live.
+    static constexpr int edge_unroll = Layer == 1 ? 2 : 1;
 
     static __device__ __forceinline__ int lane() { return threadIdx.x % width; }
     static __device__ __forceinline__ int row() { return threadIdx.x / width; }
@@ -27,10 +29,12 @@ struct WarpTile {
         d = __fmaf_rn(x, __fmaf_rn(x, c3, p), q);
     }
 
+    // The R0 register cache stores the four powers contiguously.
+    template<int Stride = pitch>
     static __device__ __forceinline__ void cubic(
         const float4* p, float x, float4& v, float4& d)
     {
-        const float4 a = p[0], b = p[pitch], c = p[2 * pitch], e = p[3 * pitch];
+        const float4 a = p[0], b = p[Stride], c = p[2 * Stride], e = p[3 * Stride];
         horner(x, a.x, b.x, c.x, e.x, v.x, d.x);
         horner(x, a.y, b.y, c.y, e.y, v.y, d.y);
         horner(x, a.z, b.z, c.z, e.z, v.z, d.z);
@@ -52,7 +56,7 @@ struct WarpTile {
             if (id < count) op.prepare(s, origin + id, id);
             __syncwarp();
 
-            #pragma unroll 1
+            #pragma unroll edge_unroll
             for (int e = 0; e < count; ++e) {
                 float fx = 0, fy = 0, fz = 0;
                 op.contract(s, e, id, fx, fy, fz);

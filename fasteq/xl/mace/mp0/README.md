@@ -72,9 +72,13 @@ edge indexing, spherical harmonics and adjoints.
 * [WarpTile<0>](../../../turbo/mace/r0_warp.cuh) owns receivers. The native build snapshots
   the two headers and includes them in its source identity. The R0
   forward kernel preserves the dense polynomial evaluation order and
-  rewrites all 16 output rows, including skipped columns.
+  rewrites all 16 output rows, including skipped columns. Both directions
+  can reuse coefficients for consecutive edges with the same sender
+  species and interval. The cache resets at each tile boundary.
 * [WarpTile<1>](../../../turbo/mace/r1_warp.cuh) owns sources. The Python overlay embeds the
-  template and policy into the verified NVRTC packet. It accumulates
+  template and policy into the verified NVRTC packet. Its paired forward
+  kernel caches the previous interval's coefficients per receiver and
+  channel. The reverse kernel unrolls two edges at a time, accumulates
   source gradients in registers and reuses consecutive receiver adjoints.
   The aligned and scalar routes share one workspace. Unaligned pointers
   select the scalar route uniformly before any vector access.
@@ -93,8 +97,14 @@ remains `horner`. Expect small FP32 rounding differences in force reduction.
 | Flag | Default | 0 | 1 |
 |---|---|---|---|
 | `XL_R0_PACK` | `auto` checks the fused R0 table | Skip packing | Require a compatible table |
+| `XL_R0_REVERSE_CACHE` | `1` for packed R0 reverse | Load each edge directly | Reuse coefficients within a tile |
 | `XL_R1_PRUNE` | `auto` checks A1 | All ten paths | Require two scalar paths |
 | `XL_R1_WARP` | `auto` enables the warp module for pruned R1 | Prior reverse module | Require pruned R1 and the warp module |
+
+The R0 reverse cache switch only affects the packed reverse kernel. Both
+variants are compiled into the native extension. After updating from a
+previous build, reapply the full patch stack on a clean XL tree so that
+the launch code in `mp-warp.patch` matches the new kernel signatures.
 
 The engine reports the selected R1 module in `r1_warp` and pruning in
 `r1_pruned`. The R0 packed kernels appear as `xl_r0_packed_forward` and

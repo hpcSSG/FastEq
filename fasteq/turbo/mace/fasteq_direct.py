@@ -20,7 +20,7 @@ HORNER_SHA = "3a136b950fd9e34197fec5aa45d9315a87983eefc2119aa8ba4167d8df5d0f95"
 TILED_SHA = "5e92f5e3560d55040739797ead42af1343cf9fa7f9bfc74a4a5ceb4273f5c532"
 PRUNED_HORNER_SHA = "6c863180a21d0807e55acf53a9b1c349b390b7db0d844a51d2009132dfd94464"
 PRUNED_TILED_SHA = "39fd0a94f8a33815bc69aff8f1c1b5b76530c1bf751e4ca1bb15c202a773dee7"
-PRUNED_WARP_SHA = "57c39f0b87181b5c3724c07425a058dd0694d4ec5f143abe3ee47d55c18442c9"
+PRUNED_WARP_SHA = "2279c377af4f2b8a700934027e3427a941084db9a5683a07e89d3859f4fca04a"
 
 # Positions in the direct renderer's accumulation order. The input digest
 # guards both permutations and all register lifetimes.
@@ -453,9 +453,41 @@ def tile_source(src, *, prune=False):
     return result
 
 
+def _cache_forward_coefficients(src):
+    """Keep the last two-path spline coefficients per receiver and channel."""
+    start = src.index("void r1_forward_owner(")
+    end = src.index("\n}", start)
+    loop = "    for (std::int32_t edge = edge_begin; edge < edge_end; ++edge) {"
+    owner = rep(src[start:end], loop, """    int cached_interval = -1;
+    float cache[8];
+""" + loop)
+    # R1 uses a single shared table across species. Only the interval
+    # selects coefficients. The local x and harmonics still vary per edge.
+    owner = rep(owner, """        #pragma unroll
+        for (int p=0;p<2;++p) radial_value[p]=fe_cubic(args->radial,edge_type,point,p*128+channel);""",
+        """        if (cached_interval != point.interval) {
+            cached_interval = point.interval;
+            const float* coeff = static_cast<const float*>(args->radial.coefficients);
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    cache[p*4+k] = coeff[(point.interval*4+k)*1280+p*128+channel];
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const float a = __fmaf_rn(point.x, cache[p*4+3], cache[p*4+2]);
+            const float b = __fmaf_rn(point.x, a, cache[p*4+1]);
+            radial_value[p] = __fmaf_rn(point.x, b, cache[p*4]);
+        }""")
+    return src[:start] + owner + src[end:]
+
+
 def warp_source(src):
     """Inject the shared tile and R1 policy into the pinned NVRTC packet."""
     require(digest(src.encode()) == PRUNED_TILED_SHA, "expected pruned Tile32 module")
+    src = _cache_forward_coefficients(src)
     prelude = "\n".join(
         Path(__file__).with_name(name).read_text(encoding="utf-8")
         for name in ("conv_tile.cuh", "r1_warp.cuh")

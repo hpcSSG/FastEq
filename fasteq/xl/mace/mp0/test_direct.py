@@ -185,6 +185,7 @@ class TestDirect(unittest.TestCase):
         self.assertIn("output[1 * (128)", owner)
         self.assertNotIn("output[2 * (128)", owner)
         self.assertNotIn("value_2 ", owner)
+        self.assertNotIn("cached_interval", owner)
         with tempfile.TemporaryDirectory() as tmp:
             calc.jit_artifact_path = str(Path(tmp) / "module.so")
             module = Path(tmp) / "module.cu"
@@ -204,6 +205,19 @@ class TestDirect(unittest.TestCase):
             self.assertIn("using R1Tile = WarpTile<1>", warp.source)
             self.assertIn("R1Tile::reverse(", warp.source)
             self.assertIn("R1Tile::cubic(", warp.source)
+            self.assertIn("edge_unroll = Layer == 1 ? 2 : 1;", warp.source)
+            self.assertIn("#pragma unroll edge_unroll", warp.source)
+            # The cache belongs to one (receiver, channel). Reevaluate the
+            # polynomial for every active edge, including interval hits.
+            owner = warp.source.split("void r1_forward_owner(", 1)[1].split("\n}", 1)[0]
+            loop = owner.index("for (std::int32_t edge = edge_begin;")
+            self.assertLess(owner.index("int cached_interval = -1;"), loop)
+            miss = owner.index("if (cached_interval != point.interval)", loop)
+            self.assertLess(owner.index("edge_is_active(", loop), miss)
+            end_miss = owner.index("\n        }", miss)
+            self.assertIn("coeff[(point.interval*4+k)*1280+p*128+channel]", owner[miss:end_miss])
+            self.assertIn("__fmaf_rn(point.x,", owner[end_miss:])
+            self.assertNotIn("fe_cubic(", owner)
             fused = warp.source.split("void symmetrix_factorized_reverse_fused_v2(", 1)[1]
             self.assertIn("__shared__ fasteq_mp0::R1Workspace workspace;", fused)
             self.assertNotIn("__shared__ Scalar force[", fused.split('\nextern "C"', 1)[0])

@@ -21,11 +21,26 @@ computed after R0. R1 pruning preserves both scalar-output paths, including
 the vector input and its derivatives. The pruning rule follows the
 [TurboMACE zero-projection approach](https://github.com/SMTG-Bham/TurboMACE/blob/c12e2a0acd13387debe151e3eed0849e09e5b6ef/python/turbomace/_zero_projection.py).
 
+## Edge reuse
+
+| Kernel | Strategy on the optimized path |
+| --- | --- |
+| R0 forward | Reuse the previous packed coefficient row within each 32-edge tile. The address includes sender species and spline interval. |
+| R0 reverse | Use the same key and evaluate the value and derivative at the current edge's offset. Set `XL_R0_REVERSE_CACHE=0` to compare with direct loads. |
+| R1 forward | Retain the two scalar paths' coefficients for consecutive edges in the same interval. The radial table is shared across species. |
+| R1 reverse | Unroll the edge loop by two. Reuse consecutive receiver adjoints and keep the spline loads per edge. |
+
+Each edge retains its own geometry, angular terms and cutoff check. The
+cache stores polynomial coefficients only. Even an interval hit requires
+evaluation at the current radius. The original edge accumulation order
+is preserved.
+
 ## Build and use
 
 Follow the [XL MP-0 build steps](../../xl/mace/mp0/README.md#build) from
 the FastEq checkout. The XL base patches must precede the four patches
-in this directory. Rebuild the native extension and regenerate its
+in this directory. Use a fresh XL source tree when updating the patch
+stack, including `mp-warp.patch`. Rebuild the native extension and regenerate its
 Python overlay together after changing the shared template. The overlay
 copies the renderer and both R1 headers into the isolated runtime.
 

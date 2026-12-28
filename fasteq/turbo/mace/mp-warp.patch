@@ -25,7 +25,7 @@
                  xl_cuda::check();
              }
              return;
-@@ -1835,7 +1842,12 @@
+@@ -1835,7 +1842,16 @@
                    && std::is_same_v<Precision,float> && !ApplyEdgeWeights) {
          if (use_warp_reverse && xl_cuda::enabled("r0b") && xl_cuda::supports_r0(args)) {
              if (args.num_nodes > 0 && args.num_edges > 0) {
@@ -33,8 +33,12 @@
 +                if (xl_cuda::use_packed_r0(args, true)) {
 +                    using Tile = xl_cuda::ReceiverTile;
 +                    const unsigned blocks = (args.num_nodes - 1) / Tile::rows + 1;
-+                    xl_cuda::xl_r0_packed_reverse
-+                        <<<blocks,Tile::threads,0,execution_space.cuda_stream()>>>(args);
++                    if (xl_cuda::r0_reverse_cache_enabled())
++                        xl_cuda::xl_r0_packed_reverse<true>
++                            <<<blocks,Tile::threads,0,execution_space.cuda_stream()>>>(args);
++                    else
++                        xl_cuda::xl_r0_packed_reverse<false>
++                            <<<blocks,Tile::threads,0,execution_space.cuda_stream()>>>(args);
 +                } else if (xl_cuda::use_r0_tile(args))
                      xl_cuda::xl_r0_reverse_tile
                          <<<static_cast<unsigned>(args.num_nodes),64,0,execution_space.cuda_stream()>>>(args);
