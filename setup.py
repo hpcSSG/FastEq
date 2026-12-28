@@ -273,6 +273,10 @@ def main():
         python_requires=">=3.10",
         packages=find_packages(where="."),
         package_data={
+            "fasteq.turbo.mace": ["*.cuh", "*.patch", "README.md"],
+            "fasteq.xl.mace": [
+                "README.md", "mp0/README.md", "mp0/*.sh", "mp0/*.patch", "mp0/*.py",
+            ],
             "fasteq.cuda": [
                 "*.so",
                 "src/eqlinear/common/eqlinear_backend_api.h",

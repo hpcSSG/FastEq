@@ -4,6 +4,8 @@ set -euo pipefail
 
 src=$(realpath "${1:?Pass the patched XL source tree}")
 out=$(realpath -m "${2:?Pass a new external build directory}")
+mp=$(dirname "$(realpath "$0")")
+operators=$(realpath "$mp/../../../turbo/mace")
 py=$("${PYTHON:-python}" -c 'import sys; print(sys.executable)')
 if [[ "$out/" == "$src/"* || -e "$out/build" || -e "$out/backend" ]]; then
     echo "Use a new output directory outside the source tree" >&2
@@ -18,15 +20,27 @@ test -x "$CUDACXX"
 test -x "$src/libsymmetrix/external/kokkos/bin/nvcc_wrapper"
 grep -q 'const bool cuda_residual' "$src/libsymmetrix/source/mace_kokkos_runtime.cpp"
 grep -q 'MP-0 shared radial' "$src/libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp"
+grep -q 'packed_coefficients' "$src/libsymmetrix/source/mace_jit_r0_arguments.hpp"
+grep -q 'xl_r0_packed_forward' "$src/libsymmetrix/source/mace_standard_r0.hpp"
+
+# Snapshot the exact headers for this build without modifying the XL checkout.
+inc="$out/include/fasteq_mp0"
+mkdir -p "$inc"
+cp "$operators/conv_tile.cuh" "$operators/r0_warp.cuh" "$inc/"
 
 tree_digest() (
     cd "$src"
-    find "$@" -name .git -prune -o -type f -print0 |
-        LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+    {
+        find "$@" -name .git -prune -o -type f -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum
+        (cd "$out/include" && sha256sum fasteq_mp0/{conv_tile,r0_warp}.cuh)
+    } | sha256sum | cut -d' ' -f1
 )
 source_sha=$(tree_digest .)
 native_sha=$(tree_digest libsymmetrix source/cpp CMakeLists.txt external)
-cmake -DSYMMETRIX_BUILD_SOURCE_DIRTY=1 -DSYMMETRIX_BUILD_SOURCE_CONTENT_SHA256="$source_sha" \
+cmake -DFETCHCONTENT_SOURCE_DIR_GPULITE="${FETCHCONTENT_SOURCE_DIR_GPULITE:-}" \
+ -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} -I\"$out/include\"" -DCMAKE_CUDA_FLAGS="${CUDAFLAGS:-} -I\"$out/include\"" \
+ -DSYMMETRIX_BUILD_SOURCE_DIRTY=1 -DSYMMETRIX_BUILD_SOURCE_CONTENT_SHA256="$source_sha" \
  -DSYMMETRIX_BUILD_NATIVE_SOURCE_CONTENT_SHA256="$native_sha" -S "$src" -B "$out/build" -DCMAKE_BUILD_TYPE=Release \
  -DCMAKE_CXX_COMPILER="$src/libsymmetrix/external/kokkos/bin/nvcc_wrapper" \
  -DPython_EXECUTABLE="$py" -DCMAKE_CUDA_HOST_COMPILER="$host_cxx" \
@@ -44,4 +58,12 @@ cmake -DSYMMETRIX_BUILD_SOURCE_DIRTY=1 -DSYMMETRIX_BUILD_SOURCE_CONTENT_SHA256="
  -DBLA_VENDOR=OpenBLAS
 cmake --build "$out/build" --target symmetrix_bindings -j "${JOBS:-4}"
 cmake --install "$out/build" --prefix "$out/backend" --component symmetrix_development_runtime
+# XL discovers backend.json relative to the entry point distribution.
+# Register the isolated development build so an installed wheel cannot
+# shadow the module or supply a mismatched source digest.
+touch "$out/backend/symmetrix_backend_cuda12_sm90/__init__.py"
+dist="$out/backend/symmetrix_xl_cuda12_sm90-0.3.0.dist-info"
+mkdir -p "$dist"
+printf 'Metadata-Version: 2.1\nName: symmetrix-xl-cuda12-sm90\nVersion: 0.3.0\n' >"$dist/METADATA"
+printf '[symmetrix.backends]\ncuda12-sm90 = symmetrix_backend_cuda12_sm90\n' >"$dist/entry_points.txt"
 sha256sum "$out/backend"/symmetrix_backend_cuda12_sm90/*.so

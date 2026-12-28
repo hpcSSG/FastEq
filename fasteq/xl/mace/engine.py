@@ -49,6 +49,17 @@ def describe():
                 artifact=_digest(foundation_pipeline_artifact.__file__))
 
 
+def _r1_selection(calculator, flag, field):
+    """An older frontend can ignore a requested specialization."""
+    policy = os.getenv(flag, "auto")
+    enabled = bool(getattr(calculator, "fasteq_r1_info", {}).get(field, False))
+    if policy not in ("auto", "0", "1"):
+        raise ValueError(f"{flag} must be auto, 0 or 1")
+    if policy != "auto" and enabled != (policy == "1"):
+        raise ValueError(f"Loaded XL frontend did not honor {flag}={policy}")
+    return enabled
+
+
 def load_model(model, backend, cache_dir):
     """Construct a single frozen calculator in a dedicated service process."""
     if __package__:
@@ -71,6 +82,8 @@ def load_model(model, backend, cache_dir):
         raise ValueError("Expected a residual MP-0 model with direct fixed-weight execution")
     module = Path(calculator.jit_artifact_path).parent / "module.cu"
     info = dict(protocol=PROTOCOL, sha=_digest(module), backend=backend, tile=32,
+                r1_pruned=_r1_selection(calculator, "XL_R1_PRUNE", "zero_projection"),
+                r1_warp=_r1_selection(calculator, "XL_R1_WARP", "warp_reverse"),
                 graph="segmented_coo", cutoff=float(calculator.cutoff), pid=os.getpid(),
                 init_s=time.perf_counter() - start, jit_origin=calculator.jit_origin, cache=stats)
     return calculator, info

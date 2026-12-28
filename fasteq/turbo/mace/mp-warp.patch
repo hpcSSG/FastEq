@@ -1,0 +1,41 @@
+--- a/libsymmetrix/source/mace_standard_r0.hpp
++++ b/libsymmetrix/source/mace_standard_r0.hpp
+@@ -11,6 +11,7 @@
+ #if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
+ #include "xl_cuda.cuh"
+ #include "xl_cuda_first.cuh"
++#include "fasteq_mp0/r0_warp.cuh"
+ #endif
+
+ namespace symmetrix::standard_r0 {
+@@ -1772,8 +1773,14 @@
+                   && std::is_same_v<Precision,float> && !ApplyEdgeWeights) {
+         if (xl_cuda::enabled("r0f") && xl_cuda::supports_r0(args)) {
+             if (args.num_nodes > 0) {
+-                xl_cuda::xl_r0_forward_all_l<128>
+-                    <<<static_cast<unsigned>(args.num_nodes),128,0,execution_space.cuda_stream()>>>(args);
++                if (xl_cuda::use_packed_r0(args, false)) {
++                    using Tile = xl_cuda::ReceiverTile;
++                    const unsigned blocks = (args.num_nodes - 1) / Tile::rows + 1;
++                    xl_cuda::xl_r0_packed_forward
++                        <<<blocks,Tile::threads,0,execution_space.cuda_stream()>>>(args);
++                } else
++                    xl_cuda::xl_r0_forward_all_l<128>
++                        <<<static_cast<unsigned>(args.num_nodes),128,0,execution_space.cuda_stream()>>>(args);
+                 xl_cuda::check();
+             }
+             return;
+@@ -1835,7 +1842,12 @@
+                   && std::is_same_v<Precision,float> && !ApplyEdgeWeights) {
+         if (use_warp_reverse && xl_cuda::enabled("r0b") && xl_cuda::supports_r0(args)) {
+             if (args.num_nodes > 0 && args.num_edges > 0) {
+-                if (xl_cuda::use_r0_tile(args))
++                if (xl_cuda::use_packed_r0(args, true)) {
++                    using Tile = xl_cuda::ReceiverTile;
++                    const unsigned blocks = (args.num_nodes - 1) / Tile::rows + 1;
++                    xl_cuda::xl_r0_packed_reverse
++                        <<<blocks,Tile::threads,0,execution_space.cuda_stream()>>>(args);
++                } else if (xl_cuda::use_r0_tile(args))
+                     xl_cuda::xl_r0_reverse_tile
+                         <<<static_cast<unsigned>(args.num_nodes),64,0,execution_space.cuda_stream()>>>(args);
+                 else if (args.coordinates_are_unit)

@@ -7,6 +7,8 @@ import shutil
 import tempfile
 
 HOOK = "attempt = device_plan.build_attempt(self.jit_compiler_backend)"
+OPERATOR_DIR = Path(__file__).resolve().parents[3] / "turbo" / "mace"
+OVERLAY_FILES = ("fasteq_direct.py", "conv_tile.cuh", "r1_warp.cuh")
 CLASS = '''
 
 class FastEqSymmetrix(Symmetrix):
@@ -58,12 +60,11 @@ def prepare(source, output):
         package = Path(stage) / "symmetrix"
         package.mkdir()
         for path in source.iterdir():
-            if path.name not in ("calculator.py", "__pycache__", "fasteq_direct.py"):
+            if path.name not in ("calculator.py", "__pycache__", *OVERLAY_FILES):
                 (package / path.name).symlink_to(path, target_is_directory=path.is_dir())
         (package / "calculator.py").write_text(patched, encoding="utf-8")
-        shutil.copyfile(
-            Path(__file__).with_name("fasteq_direct.py"), package / "fasteq_direct.py"
-        )
+        for name in OVERLAY_FILES:
+            shutil.copyfile(OPERATOR_DIR / name, package / name)
         package.rename(target)
     return target
 

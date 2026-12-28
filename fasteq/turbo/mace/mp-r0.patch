@@ -1,0 +1,175 @@
+--- a/libsymmetrix/source/xl_cuda_first.cuh
++++ b/libsymmetrix/source/xl_cuda_first.cuh
+@@ -4,6 +4,7 @@
+ #include "xl_cuda.cuh"
+ #include "mace_jit_r0_arguments.hpp"
+ #include "spherical_harmonic_device.hpp"
++#include <cstdint>
+ #include <type_traits>
+
+ namespace xl_cuda {
+@@ -118,6 +119,137 @@
+ #pragma unroll
+     for (int lm=0; lm<16; ++lm)
+         a.output[(node*16+lm)*Channels+c] = accum[lm];
++}
++
++inline bool use_r0_tile(const R0Args& a)
++{
++    // Only the direct unit-vector route recomputes the gradients here.
++    // Other layouts retain the original kernel and reduction order.
++    const char* flag = std::getenv("XL_R0_TILE");
++    const char* deterministic = std::getenv("XL_DETERMINISTIC");
++    return (!flag || std::string_view(flag) == "32")
++        && (!deterministic || std::string_view(deterministic) == "0")
++        && a.coordinates_are_unit && !a.harmonic_gradients
++        && reinterpret_cast<std::uintptr_t>(a.output_adjoint) % alignof(float4) == 0
++        && reinterpret_cast<std::uintptr_t>(a.radial.coefficients) % alignof(float4) == 0;
++}
++
++// MP-0 R0 coordinate reverse. Four adjacent channels per lane. The row
++// pitches are multiples of 128 floats and the dispatcher checks alignment.
++__device__ __forceinline__ float r0_dot4(float4 w, float4 h)
++{
++    return __fmaf_rn(w.w,h.w,__fmaf_rn(w.z,h.z,__fmaf_rn(w.y,h.y,w.x*h.x)));
++}
++
++// Paired Horner recurrence, as in the R1 direct kernel.
++__device__ __forceinline__ void r0_cubic(float x, float c0, float c1, float c2,
++        float c3, float& value, float& derivative)
++{
++    const float p = __fmaf_rn(x,c3,c2);
++    const float q = __fmaf_rn(x,p,c1);
++    value = __fmaf_rn(x,q,c0);
++    derivative = __fmaf_rn(x,__fmaf_rn(x,c3,p),q);
++}
++
++static __global__ __launch_bounds__(64,8) void xl_r0_reverse_tile(R0Args a)
++{
++    constexpr int Tile = 32;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const std::size_t node = blockIdx.x;
++    const std::int64_t row = a.first_neigh[node], stop = row+a.num_neigh[node];
++    const std::int64_t begin = row < a.edge_begin ? a.edge_begin : row;
++    const std::int64_t end = stop < a.edge_begin+a.num_edges
++        ? stop : a.edge_begin+a.num_edges;
++    if (begin >= end) return;
++    const int type = a.type_to_active[a.node_types[node]];
++    __shared__ float gradients[Tile][49], values[Tile][17];
++    __shared__ float unit[3][Tile], alpha[Tile];
++    __shared__ const float* splines[Tile];
++    __shared__ float forces[3][Tile];
++
++    // Each lane keeps 16 four-channel adjoints across all neighbor tiles.
++    float4 adj[16];
++#pragma unroll
++    for (int lm=0; lm<16; ++lm)
++        adj[lm] = reinterpret_cast<const float4*>(a.output_adjoint)[(16*node+lm)*32+lane];
++
++    for (std::int64_t origin=begin; origin<end; origin+=Tile) {
++        const int count = end-origin < Tile ? static_cast<int>(end-origin) : Tile;
++        // One thread per edge stages the FP64 interval lookup and the
++        // normalized harmonic derivatives. Padded rows avoid bank conflicts.
++        if (tid < count) {
++            const auto edge = origin+tid;
++            const double r = a.radius[edge];
++            const float* coeff = nullptr;
++            if (r < a.cutoff) {
++                float x;
++                coeff = r0_interval(a,type*a.active_type_count+a.neigh_types[edge],r,x);
++                alpha[tid] = x;
++                const float* xyz = static_cast<const float*>(a.coordinates)+edge*3;
++                const float* y = a.harmonics+(edge-a.workspace_edge_begin)*16;
++#pragma unroll
++                for (int k=0; k<3; ++k) unit[k][tid] = xyz[k];
++#pragma unroll
++                for (int k=0; k<16; ++k) values[tid][k] = y[k];
++                symmetrix::normalized_spherical_harmonic_gradients_from_direction<3,float,true>(
++                    xyz,static_cast<float>(r),gradients[tid]);
++            }
++            splines[tid] = coeff;
++        }
++        __syncthreads();
++        // Each warp reduces all 128 channels of one edge in a fixed order.
++#pragma unroll 1
++        for (int i=warp; i<count; i+=2) {
++            const float* coeff = splines[i];
++            if (!coeff) continue;
++            const float x = alpha[i];
++            float dr=0, fx=0, fy=0, fz=0;
++#pragma unroll
++            for (int l=0; l<4; ++l) {
++                const float4* p = reinterpret_cast<const float4*>(coeff)+l*32+lane;
++                const float4 c0=p[0], c1=p[128], c2=p[256], c3=p[384];
++                float4 v,d;
++                r0_cubic(x,c0.x,c1.x,c2.x,c3.x,v.x,d.x);
++                r0_cubic(x,c0.y,c1.y,c2.y,c3.y,v.y,d.y);
++                r0_cubic(x,c0.z,c1.z,c2.z,c3.z,v.z,d.z);
++                r0_cubic(x,c0.w,c1.w,c2.w,c3.w,v.w,d.w);
++#pragma unroll
++                for (int lm=l*l; lm<(l+1)*(l+1); ++lm) {
++                    const float4 g = make_float4(values[i][lm],gradients[i][lm],
++                        gradients[i][16+lm],gradients[i][32+lm]);
++                    dr = fmaf(r0_dot4(d,adj[lm]),g.x,dr);
++                    if (lm != 0) { // Y00 is constant.
++                        const float angular = r0_dot4(v,adj[lm]);
++                        fx = fmaf(angular,g.y,fx);
++                        fy = fmaf(angular,g.z,fy);
++                        fz = fmaf(angular,g.w,fz);
++                    }
++                }
++            }
++            fx = fmaf(dr,unit[0][i],fx);
++            fy = fmaf(dr,unit[1][i],fy);
++            fz = fmaf(dr,unit[2][i],fz);
++#pragma unroll
++            for (int delta=16; delta; delta>>=1) {
++                fx += __shfl_down_sync(0xffffffffu,fx,delta);
++                fy += __shfl_down_sync(0xffffffffu,fy,delta);
++                fz += __shfl_down_sync(0xffffffffu,fz,delta);
++            }
++            if (lane == 0) {
++                forces[0][i]=fx; forces[1][i]=fy; forces[2][i]=fz;
++            }
++        }
++        __syncthreads();
++        // Update consecutive edges together. Skip padded edges and preserve
++        // the R1 force already accumulated in the local workspace.
++        if (tid<count && splines[tid]) {
++            const auto off = 3*(origin+tid-a.workspace_edge_begin);
++#pragma unroll
++            for(int k=0;k<3;++k)
++                a.directed_forces[off+k] -= static_cast<double>(forces[k][tid]);
++        }
++        __syncthreads();
++    }
+ }
+
+ // One block owns a receiver. Each 16-lane subgroup walks a disjoint
+--- a/libsymmetrix/source/mace_standard_r0.hpp
++++ b/libsymmetrix/source/mace_standard_r0.hpp
+@@ -1835,7 +1835,10 @@
+                   && std::is_same_v<Precision,float> && !ApplyEdgeWeights) {
+         if (use_warp_reverse && xl_cuda::enabled("r0b") && xl_cuda::supports_r0(args)) {
+             if (args.num_nodes > 0 && args.num_edges > 0) {
+-                if (args.coordinates_are_unit)
++                if (xl_cuda::use_r0_tile(args))
++                    xl_cuda::xl_r0_reverse_tile
++                        <<<static_cast<unsigned>(args.num_nodes),64,0,execution_space.cuda_stream()>>>(args);
++                else if (args.coordinates_are_unit)
+                     xl_cuda::xl_r0_coordinate_reverse<Width,true>
+                         <<<static_cast<unsigned>(args.num_nodes),128,0,execution_space.cuda_stream()>>>(args);
+                 else
+--- a/libsymmetrix/source/mace_kokkos_first_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_first_interaction.cpp
+@@ -1112,8 +1112,8 @@
+         const auto launch_standard_reverse = [&]<bool ApplyEdgeWeights> (
+                 const auto& coordinates, const bool coordinates_are_unit) {
+ #if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
+-            // The native path uses the fixed edge16 reduction order. The
+-            // Kokkos route selector remains available for A/B runs.
++            // The CUDA dispatcher uses a tiled warp reduction when possible
++            // and retains edge16 for other layouts and numerical comparisons.
+             if constexpr (std::is_same_v<Precision,float> && !ApplyEdgeWeights
+                           && std::is_same_v<Kokkos::DefaultExecutionSpace,Kokkos::Cuda>) {
+                 if (xl_cuda::enabled("r0b") && !single_layer_readout

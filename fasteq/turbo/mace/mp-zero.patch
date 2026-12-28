@@ -1,0 +1,237 @@
+--- a/libsymmetrix/source/mace_kokkos.hpp
++++ b/libsymmetrix/source/mace_kokkos.hpp
+@@ -2837,6 +2837,9 @@
+ };
+ M1PolynomialPolicy m1_polynomial_policy = M1PolynomialPolicy::retained;
+ bool standard_m1_module_ready = false;
++// The verified JIT variant and its consumers must be enabled together.
++bool fasteq_r1_zero_eligible = false;
++bool fasteq_r1_scalar_only = false;
+ enum class M1Implementation {
+     generic,
+     builtin,
+--- a/libsymmetrix/source/mace_kokkos_model.cpp
++++ b/libsymmetrix/source/mace_kokkos_model.cpp
+@@ -22,6 +22,8 @@
+     && defined(KOKKOSKERNELS_ENABLE_TPL_ROCBLAS)
+ #include <rocblas/rocblas.h>
+ #endif
++#include <cstdint>
++#include <cstring>
+ #include "nlohmann/json.hpp"
+ #include "sphericart.hpp"
+ #include "sphericart_cuda.hpp"
+@@ -1274,6 +1276,38 @@
+                         [std::to_string(channel)][source_term];
+             }
+     Kokkos::deep_copy(this->M1_weights, h_M1_weights);
++    // Test the *loaded* FP32 coefficients. Inspect bits to admit signed
++    // zeros but reject even subnormal nonzeros under fast-math/FTZ.
++    fasteq_r1_scalar_only = false;
++    fasteq_r1_zero_eligible = false;
++#if defined(KOKKOS_ENABLE_CUDA) && defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
++    if constexpr (std::is_same_v<Precision, float>) {
++        if (first_interaction_residual && !has_field_coupling && !has_les_section
++                && !single_layer_readout && !A1_scaled && num_channels == 128
++                && num_interactions == 2 && l_max == 3 && num_lme == 40
++                && num_lm == 16 && standard_m1_module_ready && num_terms == 94
++                && file_Phi1_l == std::vector<int>{0,0,1,1,1,2,2,2,3,3}
++                && file_Phi1_l1[0] == 0 && file_Phi1_l2[0] == 0
++                && file_Phi1_l1[1] == 1 && file_Phi1_l2[1] == 1
++                && file_A1_weights.size() == 4) {
++            constexpr int paths[] = {2, 3, 3, 2};
++            auto magnitude_bits = [](float x) {
++                std::uint32_t bits;
++                std::memcpy(&bits, &x, sizeof(bits));
++                return bits & 0x7fffffffU;
++            };
++            bool valid = true;
++            for (int l = 0; l < 4; ++l) {
++                valid &= file_A1_weights[l].size() == paths[l]*128u*128u;
++                for (float w : file_A1_weights[l])
++                    valid &= l ? magnitude_bits(w) == 0 : magnitude_bits(w) < 0x7f800000U;
++            }
++            for (std::size_t i = 0; i < h_M1_weights.size(); ++i)
++                valid &= magnitude_bits(h_M1_weights.data()[i]) < 0x7f800000U;
++            fasteq_r1_zero_eligible = valid;
++        }
++    }
++#endif
+     // Begin recursive
+     const auto P1 = MultivariatePolynomial(
+         single_layer_readout ? num_LM : num_lm,
+--- a/source/cpp/mace_kokkos.cpp
++++ b/source/cpp/mace_kokkos.cpp
+@@ -1239,6 +1239,15 @@
+             "streamed_edges_mode", &MACEKokkos<Precision>::streamed_edges_mode)
+         .def_property_readonly(
+             "supports_factorized", &MACEKokkos<Precision>::supports_factorized)
++        .def_property_readonly("_fasteq_zero_projection_eligible",
++            [](const MACEKokkos<Precision>& m) { return m.fasteq_r1_zero_eligible; })
++        .def("_fasteq_activate_scalar_r1", [](MACEKokkos<Precision>& m) {
++            if (!m.fasteq_r1_zero_eligible || !m.jit_cuda_plugin_ready()
++                    || !m.use_factorized_direct_inference()
++                    || m.use_receiver_local_phi1() || m.use_channel_tiled_phi1())
++                throw std::runtime_error("FastEq scalar R1 requires verified direct FP32 inference");
++            m.fasteq_r1_scalar_only = true;
++        })
+         .def_property_readonly(
+             "jit_cuda_plugin_ready",
+             &MACEKokkos<Precision>::jit_cuda_plugin_ready)
+--- a/libsymmetrix/source/xl_cuda_second.cuh
++++ b/libsymmetrix/source/xl_cuda_second.cuh
+@@ -22,7 +22,7 @@
+ inline bool try_a1_direct_gemm(FactorizedBlasContext& blas, cudaStream_t stream,
+         int nodes, int lmax, int channels, bool field,
+         const Input& x, const Weights& weights, const Output& y,
+-        std::size_t& launches) {
++        std::size_t& launches, bool scalar_only = false) {
+     const char* flag = std::getenv("XL_A1_FUSED");
+     if (!flag || !enabled("a1") || field || nodes < 1
+             || lmax != 3 || channels != 128) return false;
+@@ -53,7 +53,7 @@
+     blas.ensure_bound(stream);
+     const float alpha=1.f, beta=0.f;
+     int start_x=0, start_y=0;
+-    for (int l=0; l<4; ++l) {
++    for (int l=0; l<(scalar_only ? 1 : 4); ++l) {
+         const auto& w=weights(l);
+         const int k=w.extent_int(0), n=w.extent_int(1);
+         const int count=2*l+1;
+@@ -126,6 +126,32 @@
+     }
+ }
+
++// Standard M1 is canonicalized at load. Only rows 0, 1, 17 contain
++// exclusively l=0 factors (x, x^2, x^3). Gradients of all other inputs
++// are killed by the transpose of their zero A1 block. Keep node pitches.
++// Reverse may alias a1 and out, with one thread per (node,channel).
++template<bool Reverse>
++static __global__ void m1_scalar_r1(const int* types, const float* a1,
++        const float* weights, const float* seed, float* out,
++        std::size_t pitch_a, std::size_t pitch_w, std::size_t pitch_seed,
++        std::size_t pitch_out) {
++    const std::size_t i = blockIdx.x;
++    const int c = threadIdx.x;
++    const float* w = weights + types[i]*pitch_w + c;
++    const float x = a1[i*pitch_a+c], xx = x*x;
++    if constexpr (Reverse) {
++        float dx = w[0];
++        dx += w[128]*(x+x);
++        dx += w[17*128]*(xx+xx+xx);
++        out[i*pitch_out+c] = dx*seed[i*pitch_seed+c];
++    } else {
++        float y = w[0]*x;
++        y += w[128]*xx;
++        y += w[17*128]*(xx*x);
++        out[i*pitch_out+c] = y;
++    }
++}
++
+ // Retain the model's actual ordering of leaves and terms. Each thread stages
+ // its own channel in shared memory for runtime-indexed monomial evaluation.
+ static __global__ void m1_forward(
+--- a/libsymmetrix/source/mace_kokkos_second_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_second_interaction.cpp
+@@ -126,6 +126,25 @@
+     // The core matrix multiplication is:
+     //         [A1_il]_mk = \sum_(ek') [Phi1_il]_m(ek') [W_il]_(ek')k
+     ensure_mh0_a1_forward_capacity(num_nodes);
++#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__) && defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
++    if constexpr (std::is_same_v<Precision, float>) {
++        if (fasteq_r1_scalar_only) {
++            if (!num_nodes) return;
++            // Never fall through to a dense consumer of unwritten Phi1/A1 rows.
++            std::size_t launches = 0;
++            if (!use_factorized_direct_inference() || !admits_batched_a1_blas()
++                    || !xl_cuda::try_a1_direct_gemm<false>(
++                        *factorized_blas_context, factorized_execution_space.cuda_stream(),
++                        num_nodes, l_max, num_channels, has_field_coupling,
++                        Phi1, A1_weights, A1, launches, true))
++                throw std::runtime_error("FastEq scalar R1 requires direct A1 GEMM");
++            batched_a1_blas_launches += launches;
++            if (completion_fence)
++                factorized_execution_space.fence("A1 scalar GEMM completion");
++            return;
++        }
++    }
++#endif
+ #ifdef SYMMETRIX_ENABLE_METAL
+     if constexpr (std::is_same_v<Precision, float>) {
+         symmetrix::execution::metal::MetalA1Layout layout;
+@@ -953,6 +972,25 @@
+         || dPhi1.extent_int(2) != num_channels)
+         Kokkos::realloc(dPhi1, num_nodes, num_lme, num_channels);
+
++#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__) && defined(KOKKOSKERNELS_ENABLE_TPL_CUBLAS)
++    if constexpr (std::is_same_v<Precision, float>) {
++        if (fasteq_r1_scalar_only) {
++            if (!num_nodes) return;
++            // Never fall through to a dense consumer of unwritten Phi1/A1 rows.
++            std::size_t launches = 0;
++            if (!use_factorized_direct_inference() || !admits_batched_a1_blas()
++                    || !xl_cuda::try_a1_direct_gemm<true>(
++                        *factorized_blas_context, factorized_execution_space.cuda_stream(),
++                        num_nodes, l_max, num_channels, has_field_coupling,
++                        output_adjoint, A1_weights_trans, dPhi1, launches, true))
++                throw std::runtime_error("FastEq scalar R1 requires direct A1 GEMM");
++            batched_a1_blas_launches += launches;
++            if (completion_fence)
++                factorized_execution_space.fence("A1 scalar GEMM completion");
++            return;
++        }
++    }
++#endif
+ #ifdef SYMMETRIX_ENABLE_METAL
+     if constexpr (std::is_same_v<Precision, float>) {
+         symmetrix::execution::metal::MetalA1Layout layout;
+@@ -2138,6 +2176,24 @@
+     const auto execution_space = use_factorized_async_inference()
+         ? factorized_execution_space : Kokkos::DefaultExecutionSpace();
+     ensure_mh0_m1_forward_capacity(num_nodes);
++#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
++    if constexpr (std::is_same_v<Precision, float>) {
++        if (fasteq_r1_scalar_only) {
++            if (!num_nodes) return;
++            if (!use_factorized_direct_inference() || use_receiver_local_phi1()
++                    || use_channel_tiled_phi1())
++                throw std::runtime_error("FastEq scalar M1 requires retained direct R1");
++            xl_cuda::m1_scalar_r1<false><<<num_nodes, 128, 0, execution_space.cuda_stream()>>>(
++                node_types.data(), A1.data(), this->M1_weights.data(), nullptr, M1.data(),
++                A1.stride(0), this->M1_weights.stride(0), 0, M1.stride(0));
++            xl_cuda::check();
++            ++standard_m1_module_forward_launch_count;
++            ++m1_recompute_forward_launch_count;
++            complete_device_stage("MACEKokkos::forward_M1_scalar");
++            return;
++        }
++    }
++#endif
+     const auto generated_input = single_layer_readout ? H1 : A1;
+     if (selected_m1_implementation == M1Implementation::device_module) {
+ #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+@@ -2524,6 +2580,24 @@
+         }
+         polynomial_adjoint = single_layer_readout ? H1_adj : A1_adj;
+     }
++#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
++    if constexpr (std::is_same_v<Precision, float>) {
++        if (fasteq_r1_scalar_only) {
++            if (!num_nodes) return;
++            if (!use_factorized_direct_inference() || use_receiver_local_phi1()
++                    || use_channel_tiled_phi1())
++                throw std::runtime_error("FastEq scalar M1 requires retained direct R1");
++            xl_cuda::m1_scalar_r1<true><<<num_nodes, 128, 0, execution_space.cuda_stream()>>>(
++                node_types.data(), A1.data(), this->M1_weights.data(), M1_adj.data(), A1_adj.data(),
++                A1.stride(0), this->M1_weights.stride(0), M1_adj.stride(0), A1_adj.stride(0));
++            xl_cuda::check();
++            ++standard_m1_module_reverse_launch_count;
++            ++m1_recompute_reverse_launch_count;
++            complete_device_stage("MACEKokkos::reverse_M1_scalar");
++            return;
++        }
++    }
++#endif
+     // Under adjoint reuse the consumer reads the A1 scale adjoint
+     // A1 . A1_adj per node. The generated M1 keeps A1, so this branch reduces
+     // it after the module, in a fixed order, instead of having the module add

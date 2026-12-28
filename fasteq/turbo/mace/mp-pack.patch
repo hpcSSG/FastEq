@@ -1,0 +1,173 @@
+--- a/libsymmetrix/source/mace_jit_r0_arguments.hpp
++++ b/libsymmetrix/source/mace_jit_r0_arguments.hpp
+@@ -52,6 +52,9 @@
+     double* directed_forces = nullptr;
+     double cutoff = 0.0;
+     const double* edge_weights = nullptr;
++    // Optional CUDA specialization. Not part of the host/device plugin ABI.
++    const Precision* packed_coefficients = nullptr;
++    const int* packed_channels = nullptr;
+ };
+
+ template<class Value>
+--- a/libsymmetrix/source/mace_kokkos.hpp
++++ b/libsymmetrix/source/mace_kokkos.hpp
+@@ -1052,6 +1052,8 @@
+ double R0_spline_h;
+ double R0_spline_min = 0.0;
+ Kokkos::View<const Precision****,Kokkos::LayoutRight> R0_spline_coefficients;
++Kokkos::View<const Precision****,Kokkos::LayoutRight> R0_packed_coefficients;
++Kokkos::View<const int*> R0_packed_channels;
+ Kokkos::View<Precision**,Kokkos::LayoutRight> R0, R0_deriv;
+ bool standard_r0_has_model_contract = false;
+ enum class R0Implementation {
+--- a/libsymmetrix/source/mace_kokkos_first_interaction.cpp
++++ b/libsymmetrix/source/mace_kokkos_first_interaction.cpp
+@@ -538,6 +538,8 @@
+             .density_state = standard_r0_density_state.data(),
+             .cutoff = r_cut,
+             .edge_weights = edge_weights,
++            .packed_coefficients = R0_packed_coefficients.data(),
++            .packed_channels = R0_packed_channels.data(),
+         };
+         if (A0_scaled)
+             r0_arguments.density = {
+@@ -1003,6 +1005,8 @@
+             .directed_forces = node_forces.data(),
+             .cutoff = r_cut,
+             .edge_weights = edge_weights,
++            .packed_coefficients = R0_packed_coefficients.data(),
++            .packed_channels = R0_packed_channels.data(),
+         };
+         if (A0_scaled)
+             r0_arguments.density = {
+--- a/libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp
++++ b/libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp
+@@ -57,6 +57,76 @@
+
+ namespace {
+
++// Build once per MP-0 model, after H0 and A0 have been folded into each
++// coefficient. Keep the native table for every other R0 execution path.
++template<class HostTable>
++bool pack_mp0_r0(
++    const HostTable& dense,
++    Kokkos::View<float****,Kokkos::LayoutRight>& packed,
++    Kokkos::View<int*>& channels)
++{
++    if (dense.extent(0) != 89 || dense.extent(1) != 255
++        || dense.extent(2) != 4 || dense.extent(3) != 512
++        || !dense.span_is_contiguous())
++        return false;
++
++    // Compare FP32 bits so signed zero is ignored but even subnormals count.
++    // Require a column to vanish for every species, interval and power.
++    std::uint32_t active[512] = {};
++    const float* src = dense.data();
++    for (std::size_t offset=0; offset<dense.size(); offset+=512) {
++        for (int j=0; j<512; ++j) {
++            std::uint32_t bits;
++            std::memcpy(&bits, src+offset+j, sizeof(bits));
++            if ((bits & 0x7f800000u) == 0x7f800000u)
++                return false;
++            active[j] |= bits & 0x7fffffffu;
++        }
++    }
++
++    // Keep scalar lanes in their native order. Each vector of four
++    // high-degree lanes must belong to a single l. Pad with -1 and zero.
++    constexpr int offsets[] = {0, 128, 168, 208, 256};
++    constexpr int capacity[] = {128, 33, 37, 35};
++    int index[256];
++    std::fill_n(index, 256, -1);
++    std::iota(index, index+128, 0);
++    for (int l=1; l<=3; ++l) {
++        int count = 0;
++        for (int c=0; c<128; ++c) {
++            if (!active[l*128+c])
++                continue;
++            if (count == capacity[l])
++                return false;
++            index[offsets[l]+count++] = c;
++        }
++    }
++
++    packed = Kokkos::View<float****,Kokkos::LayoutRight>(
++        Kokkos::view_alloc("MP-0 packed R0", Kokkos::WithoutInitializing),
++        dense.extent(0), dense.extent(1), 4, 256);
++    channels = Kokkos::View<int*>("MP-0 R0 channel map", 256);
++    auto h_packed = Kokkos::create_mirror_view(packed);
++    auto h_channels = Kokkos::create_mirror_view(channels);
++    std::copy_n(index, 256, h_channels.data());
++    for (int type=0; type<89; ++type) {
++        for (int interval=0; interval<255; ++interval) {
++            for (int k=0; k<4; ++k) {
++                for (int l=0; l<4; ++l) {
++                    for (int j=offsets[l]; j<offsets[l+1]; ++j) {
++                        const int c = index[j];
++                        h_packed(type,interval,k,j) = c < 0 ? 0.0f
++                            : dense(type,interval,k,l*128+c);
++                    }
++                }
++            }
++        }
++    }
++    Kokkos::deep_copy(packed, h_packed);
++    Kokkos::deep_copy(channels, h_channels);
++    return true;
++}
++
+ struct DualLayerSourceEdge {
+     int source;
+     int local_edge;
+@@ -327,6 +397,8 @@
+     R1 = decltype(R1)();
+     R1_deriv = decltype(R1_deriv)();
+     active_types.clear();
++    R0_packed_coefficients = decltype(R0_packed_coefficients)();
++    R0_packed_channels = decltype(R0_packed_channels)();
+     factorized_ready = false;
+     factorized_schedule_dirty = true;
+     invalidate_factorized_prepared_graph();
+@@ -4934,9 +5006,16 @@
+         || atomic_numbers_host.size()!=89 || num_channels!=128
+         || direct_foundation_pipeline_enabled)
+         throw std::runtime_error("Not eligible for MP-0 shared radial inference.");
++    const char* flag = std::getenv("XL_R0_PACK");
++    const std::string_view pack_mode = flag ? flag : "auto";
++    if (pack_mode != "auto" && pack_mode != "0" && pack_mode != "1")
++        throw std::invalid_argument("XL_R0_PACK must be auto, 0 or 1.");
+     if (!active_types.empty() && num_active_types==1
+-        && R0_spline_coefficients.extent(0)==atomic_numbers_host.size())
++        && R0_spline_coefficients.extent(0)==atomic_numbers_host.size()) {
++        if (pack_mode == "1" && R0_packed_channels.data() == nullptr)
++            throw std::runtime_error("XL_R0_PACK=1 requires a packed R0 model.");
+         return;
++    }
+     for (const auto& m : A0_weights_host)
+         if (m!=A0_weights_host.front())
+             throw std::runtime_error("Receiver-dependent A0 cannot use the shared table.");
+@@ -5011,6 +5090,14 @@
+         }
+     }
+     Kokkos::deep_copy(new_R0_coefficients, h_R0_coefficients);
++    Kokkos::View<Precision****,Kokkos::LayoutRight> new_R0_packed;
++    Kokkos::View<int*> new_R0_channels;
++    if constexpr (std::is_same_v<Precision,float>) {
++        if (pack_mode != "0"
++            && !pack_mp0_r0(h_R0_coefficients, new_R0_packed, new_R0_channels)
++            && pack_mode == "1")
++            throw std::runtime_error("XL_R0_PACK=1 requires compatible R0 spline columns.");
++    }
+
+     auto R1_values = std::vector<std::vector<std::vector<double>>>();
+     auto R1_derivatives = std::vector<std::vector<std::vector<double>>>();
+@@ -5070,6 +5157,8 @@
+     R0_spline_h = h0;
+     R0_spline_min = x0;
+     R0_spline_coefficients = new_R0_coefficients;
++    R0_packed_coefficients = new_R0_packed;
++    R0_packed_channels = new_R0_channels;
+     radial_1 = std::move(new_radial_1);
+     release_metal_tables();
+     if (A0_scaled)

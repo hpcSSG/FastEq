@@ -64,6 +64,14 @@ class TestGraph(unittest.TestCase):
         self.prepare.assert_not_called()
         self.compute.assert_not_called()
 
+    def test_explicit_specializations_require_matching_frontend(self):
+        for flag, field in (("XL_R1_PRUNE", "zero_projection"), ("XL_R1_WARP", "warp_reverse")):
+            with self.subTest(flag=flag), patch.dict("os.environ", {flag: "1"}):
+                with self.assertRaisesRegex(ValueError, "did not honor"):
+                    engine._r1_selection(SimpleNamespace(), flag, field)
+                calc = SimpleNamespace(fasteq_r1_info={field: True})
+                self.assertTrue(engine._r1_selection(calc, flag, field))
+
     def test_binary_protocol(self):
         link = Mock()
         geometry = np.concatenate((self.x.ravel(), self.cells.ravel())).astype(np.float32)
