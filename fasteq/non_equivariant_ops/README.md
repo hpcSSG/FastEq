@@ -11,15 +11,18 @@ Standalone GPU experiments for invariant message passing in **CHGNet** and **Mat
 
 Each row measures a full EFS call on a batch of two perturbed periodic crystals, Si and Cu. Timings are synchronized wall-clock medians in FP32 with TF32 disabled. Peak memory is the maximum allocated by PyTorch. The timer includes batching and geometry and excludes neighbor construction, compilation and warmup. The models use different cutoffs and problem sizes. Compare rows within each model.
 
-| Model | Atoms | Implementation | Median (ms) | Peak (GiB) |
-|---|---:|---|---:|---:|
-| CHGNet | 8,748 | FastCHGNet 0.3.0, same weights | 59.92 | 8.460 |
-| CHGNet | 8,748 | Tiled, recompute activations | 37.21 | 1.720 |
-| CHGNet | 8,748 | Tiled, cache activations | 29.90 | 4.798 |
-| MatRIS | 1,500 | Upstream compiled fast path | 99.52 | 15.509 |
-| MatRIS | 1,500 | Initial tiled implementation | 231.64 | 7.453 |
-| MatRIS | 1,500 | Fused, recompute activations | 122.78 | 7.254 |
-| MatRIS | 1,500 | Fused, cache activations | 104.42 | 13.205 |
+The baselines are **FastCHGNet 0.3.0** and **MatRIS 4M `fast`** with the same weights as their respective FastEq variants. Relative throughput is baseline latency divided by variant latency. Values below 1× indicate a slower call. Peak memory saved is the percentage reduction from the baseline. Both ratios use unrounded measurements.
+
+| Model | Atoms | Implementation | Median (ms) | Peak (GiB) | Relative throughput | Peak memory saved |
+|---|---:|---|---:|---:|---:|---:|
+| CHGNet | 8,748 | FastCHGNet 0.3.0 | 59.92 | 8.460 | 1.00× | 0.0% |
+| CHGNet | 8,748 | FastEq `stream` | 37.21 | 1.720 | 1.61× | 79.7% |
+| CHGNet | 8,748 | FastEq `cached` | 29.90 | 4.798 | 2.00× | 43.3% |
+| CHGNet | 8,748 | FastCHGNet `fast` (direct) | 29.06 | 1.612 | — | — |
+| MatRIS | 1,500 | MatRIS 4M `fast` (compiled) | 99.52 | 15.509 | 1.00× | 0.0% |
+| MatRIS | 1,500 | Initial tiled `stream` | 231.64 | 7.453 | 0.43× | 51.9% |
+| MatRIS | 1,500 | FastEq `optimized` | 122.78 | 7.254 | 0.81× | 53.2% |
+| MatRIS | 1,500 | FastEq `cached` | 104.42 | 13.205 | 0.95× | 14.9% |
 
 **CHGNet.** Caching doubled throughput relative to the same-weight FastCHGNet implementation on the largest batch. Recomputing activations reduced peak allocation by 79.7%. FastCHGNet 0.3.0 was faster on the tested batches of up to 1,500 atoms. Its separate `fast` checkpoint predicts forces and stress directly with different weights. The [CHGNet report](chgnet/README.md) treats that comparison separately.
 

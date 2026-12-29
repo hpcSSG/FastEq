@@ -18,14 +18,16 @@ The largest batch contained 1,500 atoms, 85,000 directed edges and 393,000 direc
 
 Relative to the initial tiled implementation, `optimized` achieved **1.89×** throughput and `cached` achieved **2.22×**. For the two smallest batches, all angles fit in a single tile and splitting projections gave little benefit over `both`.
 
-Each cell below gives full EFS latency in ms and peak allocation in GiB.
+The four implementation columns below give **median ms per EFS call / peak GiB**.
 
-| Atoms | Directed angles | `fast` | `stream` | `optimized` | `cached` |
-|---:|---:|---:|---:|---:|---:|
-| 12 | 3,144 | 18.24 / 0.206 | 30.49 / 0.161 | 28.02 / 0.152 | 27.17 / 0.192 |
-| 96 | 25,152 | 18.44 / 1.109 | 30.58 / 0.743 | 28.59 / 0.666 | 27.52 / 0.987 |
-| 768 | 201,216 | 56.96 / 8.059 | 126.44 / 4.207 | 69.65 / 3.938 | 60.00 / 6.820 |
-| 1,500 | 393,000 | 99.52 / 15.509 | 231.64 / 7.453 | 122.78 / 7.254 | 104.42 / 13.205 |
+The last two columns show **relative throughput / peak memory saved** against MatRIS 4M `fast` at each size. Throughput is the baseline median divided by the variant median. A ratio below 1× means the variant is slower. Both comparisons use unrounded values.
+
+| Atoms | Directed angles | MatRIS `fast` | `stream` | `optimized` | `cached` | `optimized` vs baseline | `cached` vs baseline |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 12 | 3,144 | 18.24 / 0.206 | 30.49 / 0.161 | 28.02 / 0.152 | 27.17 / 0.192 | 0.65× / 26.1% | 0.67× / 6.7% |
+| 96 | 25,152 | 18.44 / 1.109 | 30.58 / 0.743 | 28.59 / 0.666 | 27.52 / 0.987 | 0.64× / 40.0% | 0.67× / 11.0% |
+| 768 | 201,216 | 56.96 / 8.059 | 126.44 / 4.207 | 69.65 / 3.938 | 60.00 / 6.820 | 0.82× / 51.1% | 0.95× / 15.4% |
+| 1,500 | 393,000 | 99.52 / 15.509 | 231.64 / 7.453 | 122.78 / 7.254 | 104.42 / 13.205 | 0.81× / 53.2% | 0.95× / 14.9% |
 
 [Seven-variant CSV](results/fusion_full.csv) · [Individual timings and errors](results/fusion_full.json) · [Kernel counts](results/kernel_counts.json) · [Earlier six-variant run](results/fusion.csv) · [Tile-size sweep](results/h100.csv)
 

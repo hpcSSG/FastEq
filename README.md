@@ -172,6 +172,20 @@ FASTEQ_CODEGEN_BACKEND=triton python3 mace_batch.py medium float32
 ```
 
 
+## CHGNet and MatRIS performance on one H100
+
+The [tiled operators](fasteq/non_equivariant_ops/README.md) compute energy, forces and stress on prebuilt Si and Cu graphs in FP32. Each pair gives **median latency (ms) / peak GPU memory (GiB)**. Relative throughput is baseline latency divided by FastEq latency. We report ratios and memory savings only for models with identical weights.
+
+| Baseline | Atoms | Baseline ms / GiB | FastEq variant | FastEq ms / GiB | Throughput | Peak memory saved |
+|---|---:|---:|---|---:|---:|---:|
+| [FastCHGNet 0.3.0](fasteq/non_equivariant_ops/chgnet/README.md) | 8,748 | 59.92 / 8.460 | Recompute | 37.21 / 1.720 | 1.61× | 79.7% |
+| FastCHGNet 0.3.0 | 8,748 | 59.92 / 8.460 | Cache | 29.90 / 4.798 | 2.00× | 43.3% |
+| FastCHGNet `fast` (direct) | 8,748 | 29.06 / 1.612 | Cache | 29.90 / 4.798 | — | — |
+| [MatRIS 4M `fast`](fasteq/non_equivariant_ops/matris/README.md) | 1,500 | 99.52 / 15.509 | Recompute | 122.78 / 7.254 | 0.81× | 53.2% |
+| MatRIS 4M `fast` | 1,500 | 99.52 / 15.509 | Cache | 104.42 / 13.205 | 0.95× | 14.9% |
+
+FastCHGNet 0.3.0 was faster on the tested batches up to 1,500 atoms. MatRIS `fast` had the lowest latency at every tested size. The separate FastCHGNet `fast` checkpoint uses different weights and predicts forces and stress directly. Its [results are listed separately](fasteq/non_equivariant_ops/chgnet/README.md#h100-results).
+
 # FastEq Performance on a Hygon DCU
 
 ## Significant Single-Accelerator Speedup with Performance Comparable to an A800 with CuEq

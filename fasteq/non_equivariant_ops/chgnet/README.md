@@ -6,15 +6,20 @@ Choose `stream` for lower peak memory or `cached` to save intermediate activatio
 
 ## H100 results
 
-Each cell reports **median ms per EFS call / peak GiB**. Each batch contains two independent perturbed periodic crystals, diamond Si and fcc Cu. The tile size was 65,536 directed edges or angles. The benchmark checked that the official and FastCHGNet 0.3.0 state tensors matched exactly.
+The four implementation columns report **median ms per EFS call / peak GiB**. Each batch contains two independent perturbed periodic crystals, diamond Si and fcc Cu. The tile size was 65,536 directed edges or angles. The benchmark checked that the official and FastCHGNet 0.3.0 state tensors matched exactly.
 
-| Atoms | Directed angles | Official CHGNet | FastCHGNet 0.3.0 | `stream` | `cached` |
-|---:|---:|---:|---:|---:|---:|
-| 1,500 | 78,000 | 36.63 / 10.217 | 14.28 / 1.525 | 16.21 / 0.464 | 15.84 / 0.936 |
-| 2,592 | 134,784 | 54.42 / 17.384 | 20.01 / 2.547 | 19.83 / 0.648 | 17.21 / 1.520 |
-| 4,116 | 214,032 | 80.45 / 27.524 | 29.82 / 3.998 | 20.16 / 0.914 | 16.63 / 2.331 |
-| 6,144 | 319,488 | 116.34 / 41.043 | 43.36 / 5.934 | 30.56 / 1.269 | 25.06 / 3.416 |
-| 8,748 | 454,896 | 158.56 / 58.582 | 59.92 / 8.460 | 37.21 / 1.720 | 29.90 / 4.798 |
+The last two columns show **relative throughput / peak memory saved** against FastCHGNet 0.3.0 at each size. Throughput is the baseline median divided by the variant median. A ratio below 1× means the variant is slower. Both comparisons use unrounded values.
+
+| Atoms | Directed angles | Official CHGNet | FastCHGNet 0.3.0 | `stream` | `cached` | `stream` vs baseline | `cached` vs baseline |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 12 | 624 | 26.91 / 0.150 | 14.25 / 0.083 | 17.07 / 0.074 | 15.78 / 0.077 | 0.83× / 10.9% | 0.90× / 6.5% |
+| 96 | 4,992 | 20.71 / 0.738 | 12.41 / 0.165 | 13.61 / 0.098 | 12.90 / 0.127 | 0.91× / 40.4% | 0.96× / 22.8% |
+| 768 | 39,936 | 24.26 / 5.236 | 12.29 / 0.807 | 14.45 / 0.287 | 13.85 / 0.526 | 0.85× / 64.5% | 0.89× / 34.8% |
+| 1,500 | 78,000 | 36.63 / 10.217 | 14.28 / 1.525 | 16.21 / 0.464 | 15.84 / 0.936 | 0.88× / 69.6% | 0.90× / 38.6% |
+| 2,592 | 134,784 | 54.42 / 17.384 | 20.01 / 2.547 | 19.83 / 0.648 | 17.21 / 1.520 | 1.01× / 74.5% | 1.16× / 40.3% |
+| 4,116 | 214,032 | 80.45 / 27.524 | 29.82 / 3.998 | 20.16 / 0.914 | 16.63 / 2.331 | 1.48× / 77.1% | 1.79× / 41.7% |
+| 6,144 | 319,488 | 116.34 / 41.043 | 43.36 / 5.934 | 30.56 / 1.269 | 25.06 / 3.416 | 1.42× / 78.6% | 1.73× / 42.4% |
+| 8,748 | 454,896 | 158.56 / 58.582 | 59.92 / 8.460 | 37.21 / 1.720 | 29.90 / 4.798 | 1.61× / 79.7% | 2.00× / 43.3% |
 
 FastCHGNet 0.3.0 had the lowest latency among the conservative implementations at all tested sizes through 1,500 atoms. The crossover depends on graph density. With 131,072-row tiles, `cached` achieved 1.28× the throughput of FastCHGNet 0.3.0 on [4,096 Si atoms](results/Si.json) and 2.03× on [4,000 Cu atoms](results/Cu.json). These graphs had 49,152 and 528,000 directed angles respectively.
 
