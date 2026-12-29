@@ -1,0 +1,3 @@
+variant,atoms,angles,tile,dram__bytes_read.sum,dram__bytes_write.sum,peak_extra_bytes
+cutlass,1500,393000,65536,3928934912,2376481024,937433088
+epilogue,1500,393000,65536,3540847360,1974053632,870324224

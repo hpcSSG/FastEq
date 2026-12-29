@@ -34,26 +34,58 @@ def _probabilities(projection, angles, layout, opts):
     return alpha
 
 
+_GRAD = ('scatter_grad', 'gate_grad', 'first_grad')
+_SPEED = ('speed', *_GRAD)
+_CACHED = ('cached', *_SPEED)
+_EPILOGUES = ('epilogue', 'epilogue_replay', 'tail', *_SPEED)
+_CUTLASS = ('cutlass', *_EPILOGUES)
+_GATED = ('gate', *_CUTLASS)
+_SPLIT = ('optimized', 'cached', *_GATED)
+
+
 def _split(variant, layer, bonds, atoms=None, *, reverse=False):
-    if variant in ('optimized', 'cached'):
+    if variant in _SPLIT:
         from split_mlp import SplitMLP
         return SplitMLP(layer.edge_nonlinear_update, bonds, atoms,
-                        reverse_only=reverse and variant == 'cached')
+                        grad_mode=variant if reverse and variant in _GRAD else None,
+                        epilogue=variant in _EPILOGUES and (not reverse or variant != 'epilogue'),
+                        fuse_tail=variant == 'tail' and atoms is not None and not reverse,
+                        reverse_only=reverse and variant in _CACHED)
     return None
 
 
-def _split_forward(split, saved, a, s, t, c=None):
+def _activation_views(saved, rows):
+    # Pack each tile as value [n,d], preactivation [n,2d], projection [2,n,d].
+    # One allocation per layer keeps the operator output count independent of
+    # the input shape. All three buffers are contiguous, including the tail.
+    n = rows.stop - rows.start
+    block = saved[rows].view(-1, n, 128)[:5]
+    return block[0], block[1:3].view(n, -1), block[3:]
+
+
+def _attention_views(saved, rows):
+    if saved is None:
+        return None
+    n = rows.stop - rows.start
+    tile = saved[rows].view(4, n, 128)
+    return tile[:2].view(n, 256), tile[2:]
+
+
+def _ffn_buffer(saved, rows):
+    return saved[rows].view(6, rows.stop - rows.start, 128)[5]
+
+
+def _split_forward(split, saved, rows, a, s, t, c=None):
     if saved is None:
         return split.forward(a, s, t, c)
-    value, (z, x, *_) = split.replay(a, s, t, c)
-    saved.extend((value, z, x))
-    return value
+    return split.replay(a, s, t, c, out=_activation_views(saved, rows))[0]
 
 
 def _split_reverse(split, saved, angles, rows, s, t, c=None):
     if angles is not None:
         return split.replay(angles[rows], s, t, c)
-    return next(saved), (next(saved), next(saved), s, t, c)
+    value, z, x = _activation_views(saved, rows)
+    return value, (z, x, s, t, c)
 
 
 class _CudaAttention(torch.autograd.Function):
@@ -69,21 +101,26 @@ class _CudaAttention(torch.autograd.Function):
         to = torch.zeros_like(bonds)
         next_angles = torch.empty_like(angles)
         split = _split(variant, layer, bonds)
-        saved = [] if variant == 'cached' else None
+        width = 4 if variant in _SPEED else 5
+        saved = angles.new_empty((len(angles), width * angles.size(1))) if variant in _CACHED else None
         for rows in stream._tiles(len(angles), size):
             a, s, t = angles[rows], source[rows], target[rows]
+            if variant in _GATED:
+                split.attention(a, s, t, sa[rows], ta[rows], so, to, layer.edge_res_weight,
+                                next_angles[rows], cache=_attention_views(saved, rows))
+                continue
             if split is None:
                 x = stream._message_input(a, bonds, s, t)
                 value = stream._mlp(layer.edge_nonlinear_update, x, opts)
                 del x
             else:
-                value = _split_forward(split, saved, a, s, t)
+                value = _split_forward(split, saved, rows, a, s, t)
             kernel.attention(s, t, sa[rows], ta[rows], value, a, layer.edge_res_weight,
                              so, to, next_angles[rows])
             del value
         ctx.params = layer, size, opts
         ctx.save_for_backward(bonds, angles if saved is None else None, source, target,
-                              sa, ta, so, to, *(saved or ()))
+                              sa, ta, so, to, *((saved,) if saved is not None else ()))
         return so, to, next_angles
 
     @staticmethod
@@ -93,14 +130,27 @@ class _CudaAttention(torch.autograd.Function):
             return (None, None) + stream._Attention.backward(ctx, dso, dto, dnext)
         kernel = _extension()
         layer, size, opts = ctx.params
-        bonds, angles, source, target, sa, ta, so, to, *tiles = ctx.saved_tensors
-        saved = iter(tiles)
+        bonds, angles, source, target, sa, ta, so, to, *buffers = ctx.saved_tensors
+        saved = buffers[0] if buffers else None
         split = _split(ctx.variant, layer, bonds, reverse=True)
         db = torch.zeros_like(bonds) if split is None else None
         da = torch.empty_like(sa)
         dso, dto = dso.contiguous(), dto.contiguous()
+        project = None
+        if ctx.variant in _CUTLASS:
+            from cutlass_angle import extension
+            project = extension().project
+        if ctx.variant in _GATED:
+            weights = torch.cat((split.wa, layer.source_weight_linear.weight,
+                                 layer.target_weight_linear.weight))
         for rows in stream._tiles(len(source), size):
             s, t, dn = source[rows], target[rows], dnext[rows].contiguous()
+            if ctx.variant in _GATED:
+                split.attention(None if saved is not None else angles[rows], s, t, sa[rows], ta[rows], so, to,
+                                layer.edge_res_weight, da[rows], dn=dn, dso=dso,
+                                dto=dto, weights=weights, project=project,
+                                cache=_attention_views(saved, rows))
+                continue
             if split is None:
                 x = stream._leaf(stream._message_input(angles[rows], bonds, s, t))
                 with torch.enable_grad():
@@ -127,11 +177,12 @@ class _CudaAttention(torch.autograd.Function):
         return None, None, None, None, None, db, da, None, None
 
 
-def _add_ffn_grad_(dm, ffn, msg, dn):
+def _add_ffn_grad_(dm, ffn, msg, dn, pre=None):
     # Frozen Linear -> SiLU -> Dropout(eval) -> Linear: the second linear
     # output and its bias are irrelevant for the input derivative.
     first, _, _, last = ffn.layers
-    pre = F.linear(msg, first.weight, first.bias)
+    if pre is None:
+        pre = F.linear(msg, first.weight, first.bias)
     grad = torch.ops.aten.silu_backward(dn @ last.weight, pre)
     dm.addmm_(grad, first.weight)
 
@@ -148,7 +199,8 @@ class _CudaRefinement(torch.autograd.Function):
         out = torch.zeros_like(bonds)
         next_angles = torch.empty_like(angles) if keep else None
         split = _split(variant, layer, bonds, atoms)
-        saved = [] if variant == 'cached' else None
+        width = 6 if keep and variant in _SPEED else 5
+        saved = angles.new_empty((len(angles), width * angles.size(1))) if variant in _CACHED else None
         for rows in stream._tiles(len(angles), size):
             a, c, s, t = angles[rows], centers[rows], source[rows], target[rows]
             if split is None:
@@ -156,14 +208,23 @@ class _CudaRefinement(torch.autograd.Function):
                 msg = stream._mlp(layer.edge_nonlinear_update, x, opts)
                 del x
             else:
-                msg = _split_forward(split, saved, a, s, t, c)
-            update = layer.edge_FFN(msg, **opts) if keep else None
+                msg = _split_forward(split, saved, rows, a, s, t, c)
+            if keep and variant in _SPEED:
+                first, _, _, last = layer.edge_FFN.layers
+                pre = _ffn_buffer(saved, rows)
+                if first.bias is None:
+                    torch.mm(msg, first.weight.T, out=pre)
+                else:
+                    torch.addmm(first.bias, msg, first.weight.T, out=pre)
+                update = F.linear(F.silu(pre), last.weight, last.bias)
+            else:
+                update = layer.edge_FFN(msg, **opts) if keep else None
             kernel.refine(s, t, env, msg, out, a, layer.edge_res_weight, update,
                           next_angles[rows] if keep else None)
             del msg, update
         ctx.params = layer, size, opts
         ctx.save_for_backward(atoms, bonds, angles if saved is None else None, env,
-                              centers, source, target, *(saved or ()))
+                              centers, source, target, *((saved,) if saved is not None else ()))
         return out, next_angles
 
     @staticmethod
@@ -173,8 +234,8 @@ class _CudaRefinement(torch.autograd.Function):
             return (None,) + stream._Refinement.backward(ctx, dout, dnext)
         kernel = _extension()
         layer, size, opts = ctx.params
-        atoms, bonds, angles, env, centers, source, target, *tiles = ctx.saved_tensors
-        saved = iter(tiles)
+        atoms, bonds, angles, env, centers, source, target, *buffers = ctx.saved_tensors
+        saved = buffers[0] if buffers else None
         split = _split(ctx.variant, layer, bonds, atoms, reverse=True)
         if split is None:
             db, dh = torch.zeros_like(bonds), torch.zeros_like(atoms)
@@ -205,7 +266,8 @@ class _CudaRefinement(torch.autograd.Function):
                 del x, dx
             else:
                 if dn is not None:
-                    _add_ffn_grad_(dm, layer.edge_FFN, msg, dn)
+                    pre = _ffn_buffer(saved, rows) if ctx.variant in _SPEED else None
+                    _add_ffn_grad_(dm, layer.edge_FFN, msg, dn, pre)
                 grad = split.vjp(cache, dm)
                 if dn is None:
                     da[rows].copy_(grad)
@@ -231,7 +293,7 @@ def _core(model, size, variant, batch_graph, tf32=False, *, fast=False,
 
 def enable_fusion(model, tile_size=65536, variant='optimized'):
     """Install on one frozen CUDA model. Undo with matris_stream.disable_streaming."""
-    if variant not in ('fused', 'backward', 'both', 'optimized', 'cached'):
+    if variant not in ('fused', 'backward', 'both', *_SPLIT):
         raise ValueError(f'Unsupported variant {variant}')
     p = next(model.parameters())
     if not p.is_cuda or p.dtype != torch.float32:
@@ -241,11 +303,23 @@ def enable_fusion(model, tile_size=65536, variant='optimized'):
         if any(layer.edge_res_weight.numel() != 128 or layer.node_res_weight.numel() != 128
                for layer in (block.attn_block_line_graph, refine)):
             raise ValueError('Expected 128-wide MatRIS 4M')
-        if variant in ('optimized', 'cached'):
+        if variant in _SPLIT:
             layers = refine.edge_FFN.layers
             if (len(layers) != 4 or not isinstance(layers[1], torch.nn.SiLU)
                     or not isinstance(layers[2], torch.nn.Dropout)):
                 raise ValueError('Expected MatRIS SiLU edge FFN')
+    if variant in _GRAD:
+        from cutlass_grad import extension as grad_extension
+        grad_extension(first=variant == 'first_grad')
+    if variant == 'tail':
+        from cutlass_tail import extension as tail_extension
+        tail_extension()
+    if variant in _EPILOGUES:
+        from cutlass_mlp import extension as mlp_extension
+        mlp_extension()
+    if variant in _CUTLASS:
+        from cutlass_angle import extension
+        extension()
     _extension()
     stream.enable_streaming(model, tile_size)
     model.forward_core = partial(_core, model, tile_size, variant)

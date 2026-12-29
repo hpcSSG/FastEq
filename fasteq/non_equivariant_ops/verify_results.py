@@ -38,7 +38,9 @@ def verify(temp):
     target = temp / "results.csv"
     subprocess.run([sys.executable, chg / "summarize.py", "--output", target], check=True)
     total = compare(target, chg / "results" / target.name)
-    for name in ("h100", "fusion", "fusion_full"):
+    for name in ("h100", "fusion", "fusion_full", "compile", "gate", "gate_tiles",
+                 "cutlass", "cutlass64", "epi", "epi64", "epilogue", "epilogue_large",
+                 "grad1", "speedtiles", "speed_final"):
         src = mat / "results" / f"{name}.json"
         local = temp / src.name
         shutil.copyfile(src, local)

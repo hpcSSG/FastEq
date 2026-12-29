@@ -42,7 +42,7 @@ if triton is not None:
 
     @triton.jit
     def _combine_vjp(Z, Grad, Src, Dst, Centers, DB, DH, DZ, n,
-                     D: tl.constexpr, REFINE: tl.constexpr):
+                     D: tl.constexpr, REFINE: tl.constexpr, PACK: tl.constexpr):
         i = tl.program_id(0)
         j = tl.arange(0, 2 * D)
         a = i * (2 * D) + j
@@ -52,7 +52,7 @@ if triton is not None:
         g = tl.load(Grad + ((j // D) * n + i) * D + j % D)
         sig = tl.sigmoid(x)
         dz = g * sig * (1.0 + x * (1.0 - sig))
-        tl.store(DZ + a, dz)
+        tl.store(DZ + i * (4 * D if PACK else 2 * D) + j, dz)
         tl.atomic_add(DB + t * (4 * D) + j, dz, sem='relaxed')
         tl.atomic_add(DB + s * (4 * D) + 2 * D + j, dz, sem='relaxed')
         if REFINE:
@@ -62,7 +62,7 @@ if triton is not None:
 
     @triton.jit
     def _tail(X, Bias, CW, CB, GW, GB, Dy, Out, n, eps,
-              D: tl.constexpr, BACKWARD: tl.constexpr):
+              D: tl.constexpr, BACKWARD: tl.constexpr, ATTN: tl.constexpr, args):
         # One warp normalizes both branches of a message. In reverse only
         # the two input derivatives are needed, no parameter reductions.
         j = tl.arange(0, D)
@@ -81,15 +81,35 @@ if triton is not None:
         gate = ug * wg + tl.load(GB + j)
         sc = tl.sigmoid(core)
         sg = tl.sigmoid(gate)
+        if ATTN:
+            i = tl.program_id(0)
+            s = tl.load(args[0] + i) * D + j
+            t = tl.load(args[1] + i) * D + j
+            sa = tl.load(args[2] + k)
+            ta = tl.load(args[3] + k)
+            v = core * sc * sg
+            if BACKWARD:
+                gs = sa * tl.load(args[6] + s)
+                gt = ta * tl.load(args[7] + t)
+                dy = gs + gt + tl.load(Dy + k)
+                # The first 2D columns are filled by _combine_vjp.
+                off = i * (4 * D) + 2 * D + j
+                tl.store(args[8] + off, gs * (v - tl.load(args[4] + s)))
+                tl.store(args[8] + off + D, gt * (v - tl.load(args[5] + t)))
+            else:
+                tl.atomic_add(args[4] + s, sa * v, sem='relaxed')
+                tl.atomic_add(args[5] + t, ta * v, sem='relaxed')
+                tl.store(Out + k, v + tl.load(args[6] + k) * tl.load(args[7] + j))
         if BACKWARD:
-            dy = tl.load(Dy + k)
+            if not ATTN:
+                dy = tl.load(Dy + k)
             dc = dy * sg * sc * (1.0 + core * (1.0 - sc)) * wc
             dg = dy * core * sc * sg * (1.0 - sg) * wg
             dc = (dc - (tl.sum(dc, 0) + uc * tl.sum(dc * uc, 0)) / D) * rc
             dg = (dg - (tl.sum(dg, 0) + ug * tl.sum(dg * ug, 0)) / D) * rg
             tl.store(Out + k, dc)
             tl.store(Out + n * D + k, dg)
-        else:
+        elif not ATTN:
             tl.store(Out + k, core * sc * sg)
 
 
@@ -97,7 +117,8 @@ class SplitMLP:
     """Use one instance for a forward sweep and a fresh one for reverse."""
 
     @torch.no_grad()
-    def __init__(self, module, bonds, atoms=None, *, reverse_only=False):
+    def __init__(self, module, bonds, atoms=None, *, reverse_only=False, epilogue=False,
+                 fuse_tail=False, grad_mode=None):
         self.d = d = bonds.size(1)
         self.refine = atoms is not None
         self.cuda = (triton is not None and bonds.is_cuda and
@@ -133,18 +154,31 @@ class SplitMLP:
         self.w2 = torch.stack((c[3].weight, g[3].weight))
         self.bias2 = torch.stack((c[3].bias, g[3].bias))[:, None, :]
         self.db = self.dh = None
+        self.fused_mlp = None
+        self.grad_mode = grad_mode
+        if grad_mode:
+            from cutlass_grad import extension as grad_extension
+            self.grad_kernel = grad_extension(first=grad_mode == 'first_grad').run
+        self.fused_tail = None
+        if fuse_tail:
+            from cutlass_tail import extension as tail_extension
+            self.fused_tail = tail_extension().run
+        if epilogue:
+            from cutlass_mlp import extension
+            self.fused_mlp = extension().run
         if reverse_only:
             # Saved tile activations make all feature projections unnecessary.
             self.db = bonds.new_zeros((len(bonds), 4*d))
             if self.refine:
                 self.dh = atoms.new_zeros((len(atoms), 2*d))
 
-    def _tail_op(self, x, dy=None):
+    def _tail_op(self, x, dy=None, *, out=None):
         if self.cuda and x.size(1):
-            out = torch.empty_like(x if dy is not None else x[0])
+            if out is None:
+                out = torch.empty_like(x if dy is not None else x[0])
             _tail[(x.size(1),)](x, self.bias2, self.cn.weight, self.cn.bias,
                                 self.gn.weight, self.gn.bias, dy, out, x.size(1),
-                                self.cn.eps, self.d, dy is not None, num_warps=1)
+                                self.cn.eps, self.d, dy is not None, False, None, num_warps=1)
             return out
         x = x + self.bias2
         mean = x.mean(-1, keepdim=True)
@@ -154,34 +188,53 @@ class SplitMLP:
         c = u[0] * self.cn.weight + self.cn.bias
         g = torch.sigmoid(u[1] * self.gn.weight + self.gn.bias)
         if dy is None:
-            return F.silu(c) * g
+            value = F.silu(c) * g
+            return value if out is None else out.copy_(value)
         dc = torch.ops.aten.silu_backward(dy * g, c) * self.cn.weight
         dg = dy * F.silu(c) * g * (1 - g) * self.gn.weight
         dx = torch.stack((dc, dg))
         return r * (dx - dx.mean(-1, keepdim=True) - u * (u * dx).mean(-1, keepdim=True))
 
     @torch.no_grad()
-    def _run(self, angles, src, dst, centers, save):
+    def _run(self, angles, src, dst, centers, save, out=None, *, project_only=False):
         if self.refine != (centers is not None):
             raise ValueError("Center indices and atom features must be supplied together")
         n, d = angles.shape
-        z = F.linear(angles, self.wa)
+        value_out, z_out, x_out = out if out is not None else (None, None, None)
         src, dst = src.contiguous(), dst.contiguous()
         if self.refine:
             centers = centers.contiguous()
-        if self.cuda and n:
+        if self.fused_mlp is not None:
+            hidden = angles.new_empty((2, n, d))
+            # Forward needs no [n, 2d] projection. Replay returns the
+            # preactivation for the local SiLU derivative only.
+            z = z_out if z_out is not None else (
+                angles.new_empty((n, 2*d)) if save else angles.new_empty(0))
+            self.fused_mlp(angles, self.wa, self.b, self.h if self.refine else self.b,
+                           self.bias, src, dst, centers if self.refine else src[:0], hidden, z)
+        else:
+            z = (F.linear(angles, self.wa) if z_out is None else
+                 torch.mm(angles, self.wa.T, out=z_out))
+        if self.fused_mlp is None and self.cuda and n:
             hidden = z.new_empty((2, n, d))
             _combine[(n,)](z, self.b, self.h, self.bias, src, dst, centers, hidden,
                            n, d, self.refine, save, num_warps=2)
-        else:
+        elif self.fused_mlp is None:
             if self.refine:
                 z.add_(self.h.index_select(0, centers))
             z.add_(self.b[:, :2*d].index_select(0, dst))
             z.add_(self.b[:, 2*d:].index_select(0, src))
             z.add_(self.bias)
             hidden = F.silu(z.view(n, 2, d)).transpose(0, 1)
-        x = torch.bmm(hidden, self.w2.transpose(1, 2))
-        value = self._tail_op(x)
+        if self.fused_tail is not None and not save and not project_only and n >= 32768:
+            result = hidden.new_empty((n,d))
+            self.fused_tail(64,hidden,self.w2,self.bias2,self.cn.weight,self.cn.bias,
+                            self.gn.weight,self.gn.bias,self.cn.eps,result)
+            return result
+        x = torch.bmm(hidden, self.w2.transpose(1, 2), out=x_out)
+        if project_only:
+            return z if save else None, x, src, dst
+        value = self._tail_op(x, out=value_out)
         if save:
             return value, (z, x, src, dst, centers)
         return value
@@ -189,8 +242,8 @@ class SplitMLP:
     def forward(self, angles, src, dst, centers=None):
         return self._run(angles, src, dst, centers, False)
 
-    def replay(self, angles, src, dst, centers=None):
-        return self._run(angles, src, dst, centers, True)
+    def replay(self, angles, src, dst, centers=None, *, out=None):
+        return self._run(angles, src, dst, centers, True, out)
 
     @torch.no_grad()
     def vjp(self, cache, dvalue):
@@ -200,11 +253,29 @@ class SplitMLP:
             self.db = torch.zeros_like(self.b)
             if self.refine:
                 self.dh = torch.zeros_like(self.h)
+        if self.grad_mode and self.refine and n:
+            if self.grad_mode == 'first_grad':
+                grad = torch.bmm(self._tail_op(x, dvalue.contiguous()), self.w2)
+                result = z.new_empty((n, d))
+                self.grad_kernel(grad, z, self.wa, src.contiguous(), dst.contiguous(),
+                                 centers.contiguous(), self.db, self.dh, result)
+                return result
+            dz = torch.empty_like(z)
+            if self.grad_mode == 'gate_grad':
+                params = [self.bias2, self.cn.weight, self.cn.bias, self.gn.weight,
+                          self.gn.bias, dvalue.contiguous()]
+                dx = x
+            else:
+                params = []
+                dx = self._tail_op(x, dvalue.contiguous())
+            self.grad_kernel(dx, self.w2, z, src.contiguous(), dst.contiguous(),
+                             centers.contiguous(), self.db, self.dh, dz, params, self.cn.eps)
+            return dz @ self.wa
         grad = torch.bmm(self._tail_op(x, dvalue.contiguous()), self.w2)
         if self.cuda and n:
             dz = torch.empty_like(z)
             _combine_vjp[(n,)](z, grad, src, dst, centers, self.db, self.dh, dz,
-                               n, d, self.refine, num_warps=2)
+                               n, d, self.refine, False, num_warps=2)
         else:
             dz = torch.ops.aten.silu_backward(grad.transpose(0, 1).reshape(n, 2*d), z)
             self.db[:, :2*d].index_add_(0, dst, dz)
@@ -212,6 +283,47 @@ class SplitMLP:
             if self.refine:
                 self.dh.index_add_(0, centers, dz)
         return dz @ self.wa
+
+    @torch.no_grad()
+    def attention(self, angles, src, dst, sa, ta, so, to, scale, out, *,
+                  dn=None, dso=None, dto=None, weights=None, project=None, cache=None):
+        """Consume gate values and their adjoints inside the LayerNorm kernel."""
+        reverse = dn is not None
+        n, d = sa.shape
+        if reverse and cache is not None:
+            z, x = cache
+            src, dst = src.contiguous(), dst.contiguous()
+        else:
+            buffers = None if cache is None else (None, *cache)
+            z, x, src, dst = self._run(angles, src, dst, None, reverse or cache is not None,
+                                       out=buffers, project_only=True)
+        args = (src, dst, sa, ta, so, to)
+        if reverse:
+            packed = x.new_empty((n, 4*d))
+            args += (dso, dto, packed)
+            tail_out = torch.empty_like(x)
+        else:
+            args += (angles, scale)
+            tail_out = out
+        _tail[(n,)](x, self.bias2, self.cn.weight, self.cn.bias, self.gn.weight,
+                    self.gn.bias, dn, tail_out, n, self.cn.eps, d, reverse, True,
+                    args, num_warps=1)
+        if reverse:
+            if self.db is None:
+                self.db = torch.zeros_like(self.b)
+            if self.grad_mode in ('scatter_grad', 'gate_grad'):
+                self.grad_kernel(tail_out, self.w2, z, src, dst, src[:0],
+                                 self.db, self.db, packed, [], self.cn.eps)
+            else:
+                grad = torch.bmm(tail_out, self.w2)
+                _combine_vjp[(n,)](z, grad, src, dst, None, self.db, None, packed,
+                                   n, d, False, True, num_warps=2)
+            # One projection of [dz, ds, dt] replaces three angle GEMMs.
+            if project is None:
+                torch.mm(packed, weights, out=out)
+                out.addcmul_(dn, scale)
+            else:
+                project(packed, weights, dn, scale, out)
 
     @torch.no_grad()
     def finish(self):

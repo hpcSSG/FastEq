@@ -19,14 +19,16 @@ The baselines are **FastCHGNet 0.3.0** and **MatRIS 4M `fast`** with the same we
 | CHGNet | 8,748 | FastEq `stream` | 37.21 | 1.720 | 1.61× | 79.7% |
 | CHGNet | 8,748 | FastEq `cached` | 29.90 | 4.798 | 2.00× | 43.3% |
 | CHGNet | 8,748 | FastCHGNet `fast` (direct) | 29.06 | 1.612 | — | — |
-| MatRIS | 1,500 | MatRIS 4M `fast` (compiled) | 99.52 | 15.509 | 1.00× | 0.0% |
+| MatRIS | 1,500 | MatRIS 4M `fast` (`torch.compile`) | 99.52 | 15.509 | 1.00× | 0.0% |
 | MatRIS | 1,500 | Initial tiled `stream` | 231.64 | 7.453 | 0.43× | 51.9% |
 | MatRIS | 1,500 | FastEq `optimized` | 122.78 | 7.254 | 0.81× | 53.2% |
 | MatRIS | 1,500 | FastEq `cached` | 104.42 | 13.205 | 0.95× | 14.9% |
 
 **CHGNet.** Caching doubled throughput relative to the same-weight FastCHGNet implementation on the largest batch. Recomputing activations reduced peak allocation by 79.7%. FastCHGNet 0.3.0 was faster on the tested batches of up to 1,500 atoms. Its separate `fast` checkpoint predicts forces and stress directly with different weights. The [CHGNet report](chgnet/README.md) treats that comparison separately.
 
-**MatRIS.** The upstream fast path had the lowest latency at every tested size. The fused implementation with recomputation saved 53.2% of peak memory at 1,500 atoms and ran 1.89× as fast as the initial tiled version. Both optimized variants retain the two attention probability tensors for backward.
+**MatRIS.** In the earlier comparison above, the fused implementation with recomputation saved 53.2% of peak memory at 1,500 atoms and ran 1.89× as fast as the initial tiled version. A [newer H100 test with cached activations and fused gradients](matris/README.md#performance-with-cached-activations) measured 90.59 ms for FastEq `scatter_grad` versus 101.49 ms for upstream `fast` on the same 1,500-atom batch. Both directions of attention probabilities are saved for backward.
+
+In this table only upstream MatRIS compiles `forward_core`. A [separate H100 comparison](matris/README.md#optional-torchcompile-for-the-fused-core) measures FastEq `optimized` and `cached` with and without `torch.compile` against a fresh upstream baseline. Further experiments cover [fused gating](matris/README.md#fused-attention-and-gating) and the [CUTLASS projection](matris/README.md#optional-cutlass-angle-projection).
 
 ## Reproduction
 

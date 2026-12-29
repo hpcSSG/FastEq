@@ -18,7 +18,7 @@ def compare(name, observed, expected, atol):
     print(f'  {name} max_abs={(observed - expected).abs().max().item():.6g}', flush=True)
 
 
-def check_split(block, refine):
+def check_split(block, refine, grad_mode=None):
     from split_mlp import SplitMLP
 
     layer = block.refine_block_line_graph if refine else block.attn_block_line_graph
@@ -42,7 +42,7 @@ def check_split(block, refine):
 
     with torch.no_grad():
         forward = SplitMLP(module, bonds, atoms)
-        reverse = SplitMLP(module, bonds, atoms)
+        reverse = SplitMLP(module, bonds, atoms, grad_mode=grad_mode)
         if bonds.is_cuda and not (forward.cuda and reverse.cuda):
             raise RuntimeError('SplitMLP is using the fallback instead of its Triton kernels')
         values, replays, da = [], [], []
@@ -86,8 +86,13 @@ def evaluate(model, graphs, tile, variant):
         matris_stream.enable_streaming(model, tile_size=tile)
         owner, name = matris_stream, '_normalize_in_place'
     else:
-        matris_fusion.enable_fusion(model, tile_size=tile, variant=variant)
-        owner, name = matris_fusion, '_probabilities'
+        if variant.endswith('_compile'):
+            from compile_fusion import enable_compiled_fusion
+            enable_compiled_fusion(model, tile_size=tile, variant=variant.removesuffix('_compile'))
+        else:
+            matris_fusion.enable_fusion(model, tile_size=tile, variant=variant)
+        owner, name = ((matris_stream, '_normalize_in_place') if variant == 'backward'
+                       else (matris_fusion, '_probabilities'))
     try:
         with patch.object(owner, name, wraps=getattr(owner, name)) as normalize:
             def before_derivatives(*_):
@@ -110,7 +115,13 @@ def evaluate(model, graphs, tile, variant):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', default='matris_4m_matpes_pbev2')
-    parser.add_argument('--variants', nargs='+', choices=('both', 'optimized', 'cached'),
+    parser.add_argument('--variants', nargs='+',
+                        choices=('fused', 'backward', 'both', 'optimized', 'cached',
+                                 'optimized_compile', 'cached_compile', 'gate', 'gate_compile',
+                                 'cutlass', 'cutlass_compile', 'epilogue', 'epilogue_compile',
+                                 'epilogue_replay', 'epilogue_replay_compile', 'tail', 'tail_compile',
+                                 'speed', 'speed_compile', 'scatter_grad', 'scatter_grad_compile',
+                                 'gate_grad', 'gate_grad_compile', 'first_grad', 'first_grad_compile'),
                         default=['both', 'optimized', 'cached'])
     args = parser.parse_args()
     if not torch.cuda.is_available():
@@ -123,9 +134,14 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     print(torch.cuda.get_device_name(), torch.__version__, flush=True)
     model = MatRIS.load(args.checkpoint, device='cuda').eval().requires_grad_(False)
-    if set(args.variants).intersection(('optimized', 'cached')):
+    if any(name not in ('both', 'fused', 'backward') for name in args.variants):
         for refine in (False, True):
             check_split(model.interaction_block[0], refine)
+    from matris_fusion import _GRAD
+    for mode in _GRAD:
+        if mode in args.variants or mode + '_compile' in args.variants:
+            print('Checking refinement VJP', mode, flush=True)
+            check_split(model.interaction_block[0], True, grad_mode=mode)
     for graphs, tile in ((build_graphs(model, 1, 'cpu'), 257), ([sparse_graph(model)], 7)):
         n = sum(len(g.line_graph) for g in graphs)
         print(f'angles={n} tile={tile} tail={n % tile}', flush=True)

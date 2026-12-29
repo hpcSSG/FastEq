@@ -42,6 +42,17 @@ def summarize(source):
                               peak_extra_GiB=round(row['peak_extra_bytes'] / 2**30, 4),
                               peak_saving_pct=round(100 * (1 - row['peak_allocated_bytes'] /
                                                           base['peak_allocated_bytes']), 2))
+            if 'first_dynamo' in row:
+                eager = case['variants'].get(variant.removesuffix('_compile'))
+                fields.update(
+                    first_call_ms=round(row['first_call_ms'], 3),
+                    first_new_graphs=row['first_dynamo']['unique_graphs'],
+                    timed_new_graphs=row['timed_dynamo']['unique_graphs'],
+                    timed_graph_breaks=row['timed_dynamo']['graph_break'],
+                    speedup_vs_eager=(round(eager['median_ms'] / row['median_ms'], 4)
+                                      if eager and variant.endswith('_compile') else ''),
+                    peak_extra_saving_pct=round(100 * (1 - row['peak_extra_bytes'] /
+                                                       base['peak_extra_bytes']), 2))
             fields.update({'max_abs_' + name: v for name, v in row['max_abs'].items()})
             fields['passed'] = row['passed']
             yield fields

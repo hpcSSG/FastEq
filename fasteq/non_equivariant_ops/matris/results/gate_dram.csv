@@ -1,0 +1,3 @@
+variant,atoms,angles,tile,dram__bytes_read.sum,dram__bytes_write.sum,peak_extra_bytes
+optimized,1500,393000,65536,11070092032,7238635008,1461721088
+gate,1500,393000,65536,9666799104,6230749440,1428428800

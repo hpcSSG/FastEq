@@ -1,0 +1,1580 @@
+{
+  "settings": {
+    "checkpoint": "MatRIS_4M_MatPES_PBEv2.pth.tar",
+    "variants": [
+      "fast",
+      "optimized",
+      "optimized_compile",
+      "cached",
+      "cached_compile"
+    ],
+    "sizes": [
+      1,
+      2,
+      4,
+      5
+    ],
+    "tile": 65536,
+    "warmup": 4,
+    "repeat": 20,
+    "phase_repeat": 5,
+    "rtol": 0.0001,
+    "atol": [
+      1e-05,
+      0.0005,
+      0.002
+    ],
+    "device": "cuda",
+    "mode": "fast"
+  },
+  "environment": {
+    "torch": "2.11.0+cu128",
+    "python": "3.12.16",
+    "checkpoint_sha256": "73b264015338db52ed26a299371803c068b4ae0ae9789036cb870e2b097b72be",
+    "cuda": "12.8",
+    "threads": 1,
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "tf32": false,
+    "activation_checkpoint": false,
+    "total_bytes": 85028372480,
+    "dtype": "torch.float32",
+    "params": 4294897,
+    "resident_models": 5,
+    "weights_equal": true
+  },
+  "setup_ms": {
+    "fast": 0.012664,
+    "optimized": 126.734889,
+    "optimized_compile": 134.336465,
+    "cached": 0.795663,
+    "cached_compile": 1.691006
+  },
+  "cases": [
+    {
+      "scale": 1,
+      "atoms": 12,
+      "edges": 680,
+      "angles": 3144,
+      "variants": {
+        "fast": {
+          "times_ms": [
+            26.557005,
+            21.741973,
+            22.73197,
+            21.963716,
+            21.778238,
+            21.464638,
+            22.19607,
+            22.013121,
+            23.118294,
+            21.279027,
+            21.311377,
+            23.033794,
+            22.652506,
+            20.882554,
+            21.905294,
+            21.462191,
+            21.970489,
+            22.010062,
+            22.12306,
+            22.498037
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 4.470348358154297e-07,
+            "stress_GPa": 4.5299530029296875e-06
+          },
+          "passed": true,
+          "first_call_ms": 33552.133872,
+          "first_dynamo": {
+            "unique_graphs": 1,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 0.0,
+              "stress_GPa": 0.0
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 288909312,
+          "peak_extra_bytes": 134755328,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            6.920479774475098,
+            8.882399559020996,
+            8.695199966430664,
+            7.493120193481445,
+            8.852992057800293
+          ],
+          "backward_times_ms": [
+            14.015935897827148,
+            12.750144004821777,
+            12.521504402160645,
+            14.339200019836426,
+            12.799327850341797
+          ],
+          "forward_median_ms": 8.695199966430664,
+          "backward_median_ms": 12.799327850341797,
+          "median_ms": 21.990275500000003,
+          "p90_ms": 23.033794,
+          "atoms_per_s": 545.6957553805998,
+          "speedup": 1.0
+        },
+        "optimized": {
+          "times_ms": [
+            36.726406,
+            35.03444,
+            35.678252,
+            35.770574,
+            36.518877,
+            35.398122,
+            35.613484,
+            36.1462,
+            35.005401,
+            35.935547,
+            37.081373,
+            36.003072,
+            34.282813,
+            35.743098,
+            35.350484,
+            36.614956,
+            34.910043,
+            36.193698,
+            35.14681,
+            35.710852
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 5.513429641723633e-07,
+            "stress_GPa": 4.291534423828125e-06
+          },
+          "passed": true,
+          "first_call_ms": 152.892794,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 3.2782554626464844e-07,
+              "stress_GPa": 1.9073486328125e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 231180800,
+          "peak_extra_bytes": 77026816,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            13.54092788696289,
+            12.95248031616211,
+            13.067168235778809,
+            13.15129566192627,
+            13.4717435836792
+          ],
+          "backward_times_ms": [
+            22.367712020874023,
+            22.382080078125,
+            21.930015563964844,
+            22.321760177612305,
+            22.033632278442383
+          ],
+          "forward_median_ms": 13.15129566192627,
+          "backward_median_ms": 22.321760177612305,
+          "median_ms": 35.726975,
+          "p90_ms": 36.614956,
+          "atoms_per_s": 335.88066160093314,
+          "speedup": 0.6155090236438994
+        },
+        "optimized_compile": {
+          "times_ms": [
+            28.69992,
+            28.655822,
+            26.998463,
+            27.145192,
+            28.006685,
+            26.369417,
+            26.545007,
+            27.521612,
+            26.944508,
+            27.18015,
+            30.22253,
+            28.651173,
+            28.260787,
+            26.658629,
+            26.130519,
+            27.761133,
+            26.901018,
+            27.082923,
+            26.906698,
+            27.57672
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 4.76837158203125e-07,
+            "stress_GPa": 5.245208740234375e-06
+          },
+          "passed": true,
+          "first_call_ms": 13632.196202,
+          "first_dynamo": {
+            "unique_graphs": 1,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 2.8312206268310547e-07,
+              "stress_GPa": 3.814697265625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 232644608,
+          "peak_extra_bytes": 78490624,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            10.337504386901855,
+            9.854368209838867,
+            10.674304008483887,
+            9.985919952392578,
+            11.525728225708008
+          ],
+          "backward_times_ms": [
+            16.756000518798828,
+            16.598880767822266,
+            17.348064422607422,
+            16.69366455078125,
+            17.2010555267334
+          ],
+          "forward_median_ms": 10.337504386901855,
+          "backward_median_ms": 16.756000518798828,
+          "median_ms": 27.162671000000003,
+          "p90_ms": 28.655822,
+          "atoms_per_s": 441.78276871225216,
+          "speedup": 0.8095770662612671,
+          "speedup_vs_eager": 1.3152968277677846
+        },
+        "cached": {
+          "times_ms": [
+            35.42769,
+            34.478297,
+            33.579696,
+            33.470478,
+            33.405926,
+            34.054595,
+            34.453785,
+            34.334343,
+            33.995619,
+            33.484601,
+            35.086045,
+            33.153285,
+            35.505123,
+            35.192537,
+            33.794732,
+            33.406876,
+            34.31963,
+            34.230279,
+            33.711051,
+            36.157705
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 6.109476089477539e-07,
+            "stress_GPa": 3.337860107421875e-06
+          },
+          "passed": true,
+          "first_call_ms": 35.581439,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 4.76837158203125e-07,
+              "stress_GPa": 3.814697265625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 273934848,
+          "peak_extra_bytes": 119780864,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            13.592703819274902,
+            13.921792030334473,
+            14.28384017944336,
+            13.324895858764648,
+            13.28435230255127
+          ],
+          "backward_times_ms": [
+            19.830368041992188,
+            20.270591735839844,
+            21.220096588134766,
+            19.68137550354004,
+            20.00307273864746
+          ],
+          "forward_median_ms": 13.592703819274902,
+          "backward_median_ms": 20.00307273864746,
+          "median_ms": 34.142437,
+          "p90_ms": 35.42769,
+          "atoms_per_s": 351.4687601239478,
+          "speedup": 0.6440745720640856
+        },
+        "cached_compile": {
+          "times_ms": [
+            26.839386,
+            26.181161,
+            25.476007,
+            26.337224,
+            27.418891,
+            27.358162,
+            25.15587,
+            25.532718,
+            28.053452,
+            27.561259,
+            26.241422,
+            26.892123,
+            26.060146,
+            25.477955,
+            25.253486,
+            25.778387,
+            25.778919,
+            26.120127,
+            26.142137,
+            26.043151
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 4.470348358154297e-07,
+            "stress_GPa": 5.245208740234375e-06
+          },
+          "passed": true,
+          "first_call_ms": 7809.900125,
+          "first_dynamo": {
+            "unique_graphs": 1,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 2.682209014892578e-07,
+              "stress_GPa": 4.0531158447265625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 273363456,
+          "peak_extra_bytes": 119209472,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            10.708736419677734,
+            11.084511756896973,
+            10.256928443908691,
+            10.022208213806152,
+            10.807807922363281
+          ],
+          "backward_times_ms": [
+            15.28604793548584,
+            15.413151741027832,
+            16.37763214111328,
+            15.133983612060547,
+            15.845343589782715
+          ],
+          "forward_median_ms": 10.708736419677734,
+          "backward_median_ms": 15.413151741027832,
+          "median_ms": 26.131132,
+          "p90_ms": 27.418891,
+          "atoms_per_s": 459.2223559239607,
+          "speedup": 0.8415355102105796,
+          "speedup_vs_eager": 1.3065808630104505
+        }
+      },
+      "sole_gpu_client_start": true,
+      "phase_dynamo": {
+        "unique_graphs": 0,
+        "graph_break": 0
+      },
+      "sole_gpu_client_end": true
+    },
+    {
+      "scale": 2,
+      "atoms": 96,
+      "edges": 5440,
+      "angles": 25152,
+      "variants": {
+        "fast": {
+          "times_ms": [
+            23.541078,
+            21.802455,
+            21.836218,
+            21.758092,
+            20.4176,
+            22.250642,
+            22.706215,
+            20.2467,
+            22.001303,
+            20.951662,
+            19.419138,
+            21.611254,
+            24.178317,
+            21.547576,
+            22.292913,
+            22.912614,
+            23.159496,
+            22.103658,
+            21.39674,
+            22.352557
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 4.917383193969727e-07,
+            "stress_GPa": 1.430511474609375e-06
+          },
+          "passed": true,
+          "first_call_ms": 32.945101,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 0.0,
+              "stress_GPa": 0.0
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 1258418688,
+          "peak_extra_bytes": 1103700992,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            8.561280250549316,
+            8.465567588806152,
+            9.035008430480957,
+            9.10319995880127,
+            7.254752159118652
+          ],
+          "backward_times_ms": [
+            13.980799674987793,
+            13.958144187927246,
+            14.068160057067871,
+            12.479328155517578,
+            13.142848014831543
+          ],
+          "forward_median_ms": 8.561280250549316,
+          "backward_median_ms": 13.958144187927246,
+          "median_ms": 21.918760499999998,
+          "p90_ms": 23.159496,
+          "atoms_per_s": 4379.8097068490715,
+          "speedup": 1.0
+        },
+        "optimized": {
+          "times_ms": [
+            35.064532,
+            35.007593,
+            34.384466,
+            34.614817,
+            35.342246,
+            35.076845,
+            36.742542,
+            34.545101,
+            34.430665,
+            34.409074,
+            34.286403,
+            35.651629,
+            35.975848,
+            37.761344,
+            34.824234,
+            35.689091,
+            35.167965,
+            35.265889,
+            34.769091,
+            36.256735
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 7.599592208862305e-07,
+            "stress_GPa": 4.0531158447265625e-06
+          },
+          "passed": true,
+          "first_call_ms": 49.564308,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 5.662441253662109e-07,
+              "stress_GPa": 3.337860107421875e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 782595072,
+          "peak_extra_bytes": 627877376,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            13.701024055480957,
+            14.53279972076416,
+            14.050751686096191,
+            13.928671836853027,
+            14.549920082092285
+          ],
+          "backward_times_ms": [
+            21.975807189941406,
+            22.463647842407227,
+            20.91484832763672,
+            20.901216506958008,
+            22.508159637451172
+          ],
+          "forward_median_ms": 14.050751686096191,
+          "backward_median_ms": 21.975807189941406,
+          "median_ms": 35.0706885,
+          "p90_ms": 36.256735,
+          "atoms_per_s": 2737.3286384155244,
+          "speedup": 0.6249880295335518
+        },
+        "optimized_compile": {
+          "times_ms": [
+            29.05962,
+            27.505677,
+            26.572895,
+            26.836836,
+            26.750272,
+            27.833522,
+            28.378989,
+            26.345526,
+            29.143845,
+            28.202966,
+            29.071599,
+            27.207763,
+            28.414534,
+            28.830157,
+            26.938276,
+            29.241038,
+            29.034467,
+            28.01119,
+            28.62842,
+            27.581614
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 5.960464477539062e-07,
+            "stress_GPa": 2.384185791015625e-06
+          },
+          "passed": true,
+          "first_call_ms": 28.490638,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 4.76837158203125e-07,
+              "stress_GPa": 1.6689300537109375e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 794433024,
+          "peak_extra_bytes": 639715328,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            9.894944190979004,
+            9.56054401397705,
+            10.36950397491455,
+            11.642815589904785,
+            10.336288452148438
+          ],
+          "backward_times_ms": [
+            16.36947250366211,
+            16.531200408935547,
+            15.921567916870117,
+            17.00966453552246,
+            16.3953914642334
+          ],
+          "forward_median_ms": 10.336288452148438,
+          "backward_median_ms": 16.3953914642334,
+          "median_ms": 28.107078,
+          "p90_ms": 29.071599,
+          "atoms_per_s": 3415.50978725003,
+          "speedup": 0.7798306355431183,
+          "speedup_vs_eager": 1.247752914764032
+        },
+        "cached": {
+          "times_ms": [
+            35.642411,
+            33.837895,
+            33.92027,
+            34.857012,
+            33.801115,
+            33.869478,
+            33.514651,
+            34.890747,
+            33.283739,
+            34.746952,
+            34.157887,
+            33.347939,
+            38.927669,
+            34.940588,
+            33.712831,
+            35.535559,
+            35.144381,
+            35.414555,
+            35.04551,
+            35.686079
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 7.152557373046875e-07,
+            "stress_GPa": 4.0531158447265625e-06
+          },
+          "passed": true,
+          "first_call_ms": 36.981288,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 4.76837158203125e-07,
+              "stress_GPa": 3.337860107421875e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 1128592384,
+          "peak_extra_bytes": 973874688,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            12.847935676574707,
+            12.648127555847168,
+            13.21993637084961,
+            12.92899227142334,
+            12.826432228088379
+          ],
+          "backward_times_ms": [
+            20.403423309326172,
+            20.22537612915039,
+            20.347232818603516,
+            20.77680015563965,
+            20.927040100097656
+          ],
+          "forward_median_ms": 12.847935676574707,
+          "backward_median_ms": 20.403423309326172,
+          "median_ms": 34.801981999999995,
+          "p90_ms": 35.642411,
+          "atoms_per_s": 2758.4635840567935,
+          "speedup": 0.6298135692386715
+        },
+        "cached_compile": {
+          "times_ms": [
+            27.905145,
+            27.896757,
+            26.084451,
+            25.942124,
+            25.807118,
+            25.995948,
+            25.575685,
+            27.70089,
+            25.620864,
+            27.792258,
+            25.946166,
+            25.84658,
+            28.506346,
+            28.100121,
+            26.537911,
+            25.80808,
+            27.904067,
+            27.212423,
+            27.672124,
+            27.731087
+          ],
+          "max_abs": {
+            "energy_eV_atom": 2.384185791015625e-07,
+            "force_eV_A": 5.662441253662109e-07,
+            "stress_GPa": 2.384185791015625e-06
+          },
+          "passed": true,
+          "first_call_ms": 28.223395,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 4.172325134277344e-07,
+              "stress_GPa": 1.9073486328125e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 1123707904,
+          "peak_extra_bytes": 968990208,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            11.578368186950684,
+            10.877056121826172,
+            11.554047584533691,
+            11.74665641784668,
+            10.509984016418457
+          ],
+          "backward_times_ms": [
+            15.581184387207031,
+            14.692416191101074,
+            15.666144371032715,
+            16.088735580444336,
+            15.399200439453125
+          ],
+          "forward_median_ms": 11.554047584533691,
+          "backward_median_ms": 15.581184387207031,
+          "median_ms": 26.875167,
+          "p90_ms": 27.905145,
+          "atoms_per_s": 3572.0708265738403,
+          "speedup": 0.8155767180907191,
+          "speedup_vs_eager": 1.2949494230119571
+        }
+      },
+      "sole_gpu_client_start": true,
+      "phase_dynamo": {
+        "unique_graphs": 0,
+        "graph_break": 0
+      },
+      "sole_gpu_client_end": true
+    },
+    {
+      "scale": 4,
+      "atoms": 768,
+      "edges": 43520,
+      "angles": 201216,
+      "variants": {
+        "fast": {
+          "times_ms": [
+            57.385572,
+            55.438271,
+            55.331883,
+            55.205107,
+            55.266777,
+            55.576341,
+            55.17072,
+            55.19749,
+            55.232693,
+            55.275846,
+            55.17222,
+            55.417694,
+            55.213561,
+            55.349479,
+            55.304292,
+            55.278721,
+            55.228771,
+            55.293379,
+            55.326238,
+            55.318629
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 5.513429641723633e-07,
+            "stress_GPa": 7.152557373046875e-07
+          },
+          "passed": true,
+          "first_call_ms": 56.583872,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 0.0,
+              "stress_GPa": 0.0
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 8719274496,
+          "peak_extra_bytes": 8560036864,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            23.815391540527344,
+            23.82009506225586,
+            23.778911590576172,
+            23.827423095703125,
+            23.845760345458984
+          ],
+          "backward_times_ms": [
+            31.045631408691406,
+            31.020063400268555,
+            31.048416137695312,
+            31.043743133544922,
+            31.045055389404297
+          ],
+          "forward_median_ms": 23.82009506225586,
+          "backward_median_ms": 31.045055389404297,
+          "median_ms": 55.28605,
+          "p90_ms": 55.438271,
+          "atoms_per_s": 13891.388514824263,
+          "speedup": 1.0
+        },
+        "optimized": {
+          "times_ms": [
+            67.509003,
+            67.238643,
+            67.198882,
+            67.220819,
+            67.172798,
+            67.26515,
+            67.171972,
+            67.161033,
+            67.149537,
+            67.137748,
+            67.337026,
+            67.624851,
+            67.266805,
+            67.286767,
+            67.19987,
+            67.307921,
+            67.270855,
+            67.166823,
+            67.269997,
+            67.218779
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 9.387731552124023e-07,
+            "stress_GPa": 2.86102294921875e-06
+          },
+          "passed": true,
+          "first_call_ms": 67.853328,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 4.76837158203125e-07,
+              "force_eV_A": 8.046627044677734e-07,
+              "stress_GPa": 2.1457672119140625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 4294338560,
+          "peak_extra_bytes": 4135100928,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            26.60259246826172,
+            26.643327713012695,
+            26.624927520751953,
+            26.646623611450195,
+            26.64313507080078
+          ],
+          "backward_times_ms": [
+            40.203102111816406,
+            40.239646911621094,
+            40.22073745727539,
+            40.19094467163086,
+            40.17619323730469
+          ],
+          "forward_median_ms": 26.64313507080078,
+          "backward_median_ms": 40.203102111816406,
+          "median_ms": 67.229731,
+          "p90_ms": 67.337026,
+          "atoms_per_s": 11423.517372098366,
+          "speedup": 0.8223452507938787
+        },
+        "optimized_compile": {
+          "times_ms": [
+            65.381624,
+            65.024713,
+            64.939426,
+            65.03907,
+            64.95587,
+            64.933053,
+            64.947761,
+            64.963846,
+            64.944717,
+            64.922712,
+            65.309074,
+            64.939209,
+            64.980766,
+            65.271268,
+            65.070695,
+            65.093766,
+            64.963765,
+            65.136246,
+            65.04181,
+            64.971945
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 8.493661880493164e-07,
+            "stress_GPa": 2.384185791015625e-06
+          },
+          "passed": true,
+          "first_call_ms": 65.755882,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 6.854534149169922e-07,
+              "stress_GPa": 2.1457672119140625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 4261021696,
+          "peak_extra_bytes": 4101784064,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            26.071935653686523,
+            26.101696014404297,
+            26.04707145690918,
+            26.150047302246094,
+            26.157663345336914
+          ],
+          "backward_times_ms": [
+            38.5945930480957,
+            38.652286529541016,
+            38.65292739868164,
+            38.5937614440918,
+            38.663936614990234
+          ],
+          "forward_median_ms": 26.101696014404297,
+          "backward_median_ms": 38.652286529541016,
+          "median_ms": 64.97635550000001,
+          "p90_ms": 65.271268,
+          "atoms_per_s": 11819.684161879468,
+          "speedup": 0.8508641270284849,
+          "speedup_vs_eager": 1.0346799306095276
+        },
+        "cached": {
+          "times_ms": [
+            57.64965,
+            57.555258,
+            57.626353,
+            57.605256,
+            57.589629,
+            57.593664,
+            58.206824,
+            57.57389,
+            57.590811,
+            57.53765,
+            57.75394,
+            57.614215,
+            57.628228,
+            57.600194,
+            57.636195,
+            57.5359,
+            57.574493,
+            57.656801,
+            57.656139,
+            57.59895
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 8.791685104370117e-07,
+            "stress_GPa": 2.6226043701171875e-06
+          },
+          "passed": true,
+          "first_call_ms": 58.389256,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 4.76837158203125e-07,
+              "force_eV_A": 8.344650268554688e-07,
+              "stress_GPa": 2.6226043701171875e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 7393224192,
+          "peak_extra_bytes": 7233986560,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            27.06537628173828,
+            27.13360023498535,
+            27.133535385131836,
+            27.163999557495117,
+            27.18671989440918
+          ],
+          "backward_times_ms": [
+            30.149856567382812,
+            30.13055992126465,
+            30.148448944091797,
+            30.111648559570312,
+            30.151519775390625
+          ],
+          "forward_median_ms": 27.13360023498535,
+          "backward_median_ms": 30.148448944091797,
+          "median_ms": 57.602725,
+          "p90_ms": 57.656801,
+          "atoms_per_s": 13332.702576136806,
+          "speedup": 0.959781850598214
+        },
+        "cached_compile": {
+          "times_ms": [
+            55.495168,
+            55.387724,
+            55.455451,
+            55.351717,
+            55.351148,
+            55.435595,
+            55.518084,
+            55.387408,
+            55.330928,
+            55.411983,
+            55.594994,
+            55.435849,
+            55.384957,
+            55.460204,
+            55.512501,
+            55.431759,
+            55.536924,
+            55.568557,
+            55.531,
+            55.449704
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 7.897615432739258e-07,
+            "stress_GPa": 2.384185791015625e-06
+          },
+          "passed": true,
+          "first_call_ms": 56.091145,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 6.332993507385254e-07,
+              "stress_GPa": 2.1457672119140625e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 7349910528,
+          "peak_extra_bytes": 7190672896,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            26.64476776123047,
+            26.629247665405273,
+            26.587360382080078,
+            26.5600643157959,
+            26.55353546142578
+          ],
+          "backward_times_ms": [
+            28.58576011657715,
+            28.54854393005371,
+            28.543903350830078,
+            28.54604721069336,
+            28.573440551757812
+          ],
+          "forward_median_ms": 26.587360382080078,
+          "backward_median_ms": 28.54854393005371,
+          "median_ms": 55.442776499999994,
+          "p90_ms": 55.536924,
+          "atoms_per_s": 13852.120122447332,
+          "speedup": 0.9971731844995174,
+          "speedup_vs_eager": 1.038958158958724
+        }
+      },
+      "sole_gpu_client_start": true,
+      "phase_dynamo": {
+        "unique_graphs": 0,
+        "graph_break": 0
+      },
+      "sole_gpu_client_end": true
+    },
+    {
+      "scale": 5,
+      "atoms": 1500,
+      "edges": 85000,
+      "angles": 393000,
+      "variants": {
+        "fast": {
+          "times_ms": [
+            102.392623,
+            99.242823,
+            99.327904,
+            98.969471,
+            98.944801,
+            99.105029,
+            98.938186,
+            99.201591,
+            99.382351,
+            100.557987,
+            100.525765,
+            99.786598,
+            99.51425,
+            99.434777,
+            99.942065,
+            100.643952,
+            100.384778,
+            99.979843,
+            100.446725,
+            100.663188
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 6.556510925292969e-07,
+            "stress_GPa": 1.430511474609375e-06
+          },
+          "passed": true,
+          "first_call_ms": 99.950649,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 0.0,
+              "force_eV_A": 0.0,
+              "stress_GPa": 0.0
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 16718450688,
+          "peak_extra_bytes": 16554284032,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            43.5623664855957,
+            43.78940963745117,
+            43.7861442565918,
+            43.781375885009766,
+            43.777854919433594
+          ],
+          "backward_times_ms": [
+            56.08816146850586,
+            56.091583251953125,
+            56.079105377197266,
+            56.07689666748047,
+            56.11929702758789
+          ],
+          "forward_median_ms": 43.781375885009766,
+          "backward_median_ms": 56.08816146850586,
+          "median_ms": 99.650424,
+          "p90_ms": 100.643952,
+          "atoms_per_s": 15052.620348108103,
+          "speedup": 1.0
+        },
+        "optimized": {
+          "times_ms": [
+            122.497297,
+            122.806922,
+            122.627837,
+            122.553245,
+            122.501808,
+            122.623542,
+            122.720877,
+            122.829712,
+            122.879482,
+            123.982486,
+            123.985382,
+            123.857734,
+            123.010584,
+            122.936501,
+            123.856863,
+            124.077803,
+            123.6678,
+            123.65496,
+            123.859621,
+            123.930769
+          ],
+          "max_abs": {
+            "energy_eV_atom": 9.5367431640625e-07,
+            "force_eV_A": 8.940696716308594e-07,
+            "stress_GPa": 2.86102294921875e-06
+          },
+          "passed": true,
+          "first_call_ms": 122.851592,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 7.450580596923828e-07,
+              "stress_GPa": 2.6226043701171875e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 7857013760,
+          "peak_extra_bytes": 7692847104,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            48.02592086791992,
+            48.339935302734375,
+            48.15987014770508,
+            48.15961456298828,
+            48.229888916015625
+          ],
+          "backward_times_ms": [
+            75.33039855957031,
+            75.380126953125,
+            75.30815887451172,
+            75.32313537597656,
+            75.31734466552734
+          ],
+          "forward_median_ms": 48.15987014770508,
+          "backward_median_ms": 75.32313537597656,
+          "median_ms": 122.97354250000001,
+          "p90_ms": 123.982486,
+          "atoms_per_s": 12197.745706154637,
+          "speedup": 0.8103403543083261
+        },
+        "optimized_compile": {
+          "times_ms": [
+            118.808344,
+            118.932499,
+            118.559932,
+            118.669982,
+            118.653491,
+            118.626814,
+            118.906595,
+            118.814217,
+            118.899045,
+            120.646514,
+            120.116235,
+            120.031729,
+            119.227127,
+            119.308801,
+            120.271582,
+            120.415056,
+            119.943208,
+            119.624585,
+            120.216839,
+            120.506736
+          ],
+          "max_abs": {
+            "energy_eV_atom": 7.152557373046875e-07,
+            "force_eV_A": 7.748603820800781e-07,
+            "stress_GPa": 1.6689300537109375e-06
+          },
+          "passed": true,
+          "first_call_ms": 119.065712,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 2.384185791015625e-07,
+              "force_eV_A": 5.662441253662109e-07,
+              "stress_GPa": 9.5367431640625e-07
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 7785836032,
+          "peak_extra_bytes": 7621669376,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            46.70499038696289,
+            47.12345504760742,
+            46.885982513427734,
+            47.21926498413086,
+            47.216575622558594
+          ],
+          "backward_times_ms": [
+            72.68009948730469,
+            72.69270324707031,
+            72.69766235351562,
+            72.74269104003906,
+            72.7699203491211
+          ],
+          "forward_median_ms": 47.12345504760742,
+          "backward_median_ms": 72.69766235351562,
+          "median_ms": 119.267964,
+          "p90_ms": 120.415056,
+          "atoms_per_s": 12576.721775849212,
+          "speedup": 0.8355171049956046,
+          "speedup_vs_eager": 1.0310693532087125
+        },
+        "cached": {
+          "times_ms": [
+            104.346775,
+            104.479386,
+            104.824957,
+            104.328531,
+            104.432416,
+            104.337978,
+            104.499522,
+            104.506591,
+            104.841035,
+            105.390208,
+            105.784177,
+            105.871294,
+            104.771702,
+            104.622596,
+            105.551203,
+            105.834975,
+            105.501339,
+            105.077495,
+            106.204756,
+            105.384327
+          ],
+          "max_abs": {
+            "energy_eV_atom": 9.5367431640625e-07,
+            "force_eV_A": 8.940696716308594e-07,
+            "stress_GPa": 2.86102294921875e-06
+          },
+          "passed": true,
+          "first_call_ms": 104.717101,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 4.76837158203125e-07,
+              "force_eV_A": 7.301568984985352e-07,
+              "stress_GPa": 2.86102294921875e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 14248921088,
+          "peak_extra_bytes": 14084754432,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            48.83884811401367,
+            48.79792022705078,
+            48.96473693847656,
+            49.209312438964844,
+            49.11830520629883
+          ],
+          "backward_times_ms": [
+            56.09561538696289,
+            56.063392639160156,
+            56.06198501586914,
+            56.056095123291016,
+            56.06694412231445
+          ],
+          "forward_median_ms": 48.96473693847656,
+          "backward_median_ms": 56.063392639160156,
+          "median_ms": 104.83299600000001,
+          "p90_ms": 105.834975,
+          "atoms_per_s": 14308.472115019968,
+          "speedup": 0.9505635420359444
+        },
+        "cached_compile": {
+          "times_ms": [
+            100.565207,
+            100.575698,
+            100.484317,
+            100.291228,
+            100.395766,
+            100.344592,
+            100.542147,
+            100.584368,
+            100.961077,
+            101.930106,
+            101.879693,
+            101.439433,
+            100.890719,
+            100.811935,
+            100.880205,
+            101.906001,
+            101.682674,
+            101.338275,
+            102.258644,
+            102.153989
+          ],
+          "max_abs": {
+            "energy_eV_atom": 4.76837158203125e-07,
+            "force_eV_A": 7.748603820800781e-07,
+            "stress_GPa": 1.9073486328125e-06
+          },
+          "passed": true,
+          "first_call_ms": 100.786029,
+          "first_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "first_check": {
+            "passed": true,
+            "max_abs": {
+              "energy_eV_atom": 4.76837158203125e-07,
+              "force_eV_A": 6.556510925292969e-07,
+              "stress_GPa": 1.6689300537109375e-06
+            }
+          },
+          "warmup_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "peak_allocated_bytes": 13971645952,
+          "peak_extra_bytes": 13807479296,
+          "timed_dynamo": {
+            "unique_graphs": 0,
+            "graph_break": 0
+          },
+          "forward_times_ms": [
+            48.04851150512695,
+            47.942752838134766,
+            48.12947082519531,
+            48.2116813659668,
+            48.11759948730469
+          ],
+          "backward_times_ms": [
+            53.430145263671875,
+            53.451168060302734,
+            53.483585357666016,
+            54.305503845214844,
+            53.42646408081055
+          ],
+          "forward_median_ms": 48.11759948730469,
+          "backward_median_ms": 53.451168060302734,
+          "median_ms": 100.885462,
+          "p90_ms": 101.930106,
+          "atoms_per_s": 14868.346442225738,
+          "speedup": 0.987758018097791,
+          "speedup_vs_eager": 1.03912886873631
+        }
+      },
+      "sole_gpu_client_start": true,
+      "phase_dynamo": {
+        "unique_graphs": 0,
+        "graph_break": 0
+      },
+      "sole_gpu_client_end": true
+    }
+  ],
+  "complete": true,
+  "passed": true
+}

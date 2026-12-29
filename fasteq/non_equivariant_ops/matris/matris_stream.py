@@ -197,7 +197,8 @@ class _Refinement(torch.autograd.Function):
 
 
 def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
-                 training=False, activation_checkpoint=False, operators=None):
+                 training=False, activation_checkpoint=False, operators=None,
+                 compiled_ops=None):
     if training or model.training or activation_checkpoint:
         raise ValueError('Streamed MatRIS needs eval mode and activation_checkpoint=False')
     opts = dict(fast=fast, training=False, tf32=tf32)
@@ -207,13 +208,21 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
                              if operators is None else operators)
     h = model.atom_embedding(batch_graph['atomic_numbers'] - 1)
     bonds, weights = model.edge_embedding(graphs=batch_graph, fast=fast)
-    angles = _Embed.apply(model.three_body_embedding, size, fast, batch_graph['unit_edge_vectors'],
-                          line['target_DE_index'], line['source_DE_index'])
+    vectors = batch_graph['unit_edge_vectors']
+    if compiled_ops is None:
+        angles = _Embed.apply(model.three_body_embedding, size, fast, vectors,
+                              line['target_DE_index'], line['source_DE_index'])
+    else:
+        angles = compiled_ops(-1, vectors, line['target_DE_index'], line['source_DE_index'])[0]
     atom_args = dict(graph=batch_graph['atom_graph_dict'],
                      directed2undirected=batch_graph['directed2undirected'], **opts)
     for i, block in enumerate(model.interaction_block):
         attn = block.attn_block_line_graph
-        so, to, angles = attention(attn, size, opts, bonds, angles, src, dst)
+        if compiled_ops is None:
+            so, to, angles = attention(attn, size, opts, bonds, angles, src, dst)
+        else:
+            sl, tl = line['softmax_layout']
+            so, to, angles = compiled_ops(2*i, bonds, angles, src, dst, *sl, *tl)
         fused = torch.cat((bonds, to, so), dim=1)
         bonds = scale_res(_mlp(attn.node_nonlinear_update, fused, opts), bonds,
                           attn.node_res_weight, fast=fast)
@@ -225,8 +234,12 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
         env = linear(weights['line graph'], refine.learnable_envelope.weight,
                      refine.learnable_envelope.bias, **opts)
         keep = i + 1 < len(model.interaction_block)
-        reduced, angles = refinement(refine, size, opts, keep, h, bonds, angles, env,
-                                     line['atom_list'], src, dst)
+        if compiled_ops is None:
+            reduced, angles = refinement(refine, size, opts, keep, h, bonds, angles, env,
+                                         line['atom_list'], src, dst)
+        else:
+            result = compiled_ops(2*i+1, h, bonds, angles, env, line['atom_list'], src, dst)
+            reduced, angles = result[0], result[1] if keep else None
         bonds = scale_res(refine.node_FFN(reduced, **opts), bonds,
                           refine.node_res_weight, fast=fast)
         h, bonds = block.refine_block_atom_graph(
