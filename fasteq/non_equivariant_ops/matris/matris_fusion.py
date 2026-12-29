@@ -43,10 +43,11 @@ _GATED = ('gate', *_CUTLASS)
 _SPLIT = ('optimized', 'cached', *_GATED)
 
 
-def _split(variant, layer, bonds, atoms=None, *, reverse=False):
+def _split(variant, layer, bonds, atoms=None, *, reverse=False, ctx=None):
     if variant in _SPLIT:
         from split_mlp import SplitMLP
         return SplitMLP(layer.edge_nonlinear_update, bonds, atoms,
+                        packed=getattr(ctx, 'pack', None), derivative=getattr(ctx, 'derivative', False),
                         grad_mode=variant if reverse and variant in _GRAD else None,
                         epilogue=variant in _EPILOGUES and (not reverse or variant != 'epilogue'),
                         fuse_tail=variant == 'tail' and atoms is not None and not reverse,
@@ -100,10 +101,12 @@ class _CudaAttention(torch.autograd.Function):
         so = torch.zeros_like(bonds)
         to = torch.zeros_like(bonds)
         next_angles = torch.empty_like(angles)
-        split = _split(variant, layer, bonds)
+        split = _split(variant, layer, bonds, ctx=ctx)
         width = 4 if variant in _SPEED else 5
         saved = angles.new_empty((len(angles), width * angles.size(1))) if variant in _CACHED else None
         for rows in stream._tiles(len(angles), size):
+            if getattr(ctx, 'stats', None) is not None:
+                split.stats = ctx.stats[rows]
             a, s, t = angles[rows], source[rows], target[rows]
             if variant in _GATED:
                 split.attention(a, s, t, sa[rows], ta[rows], so, to, layer.edge_res_weight,
@@ -132,7 +135,7 @@ class _CudaAttention(torch.autograd.Function):
         layer, size, opts = ctx.params
         bonds, angles, source, target, sa, ta, so, to, *buffers = ctx.saved_tensors
         saved = buffers[0] if buffers else None
-        split = _split(ctx.variant, layer, bonds, reverse=True)
+        split = _split(ctx.variant, layer, bonds, reverse=True, ctx=ctx)
         db = torch.zeros_like(bonds) if split is None else None
         da = torch.empty_like(sa)
         dso, dto = dso.contiguous(), dto.contiguous()
@@ -141,9 +144,13 @@ class _CudaAttention(torch.autograd.Function):
             from cutlass_angle import extension
             project = extension().project
         if ctx.variant in _GATED:
-            weights = torch.cat((split.wa, layer.source_weight_linear.weight,
-                                 layer.target_weight_linear.weight))
+            weights = split.project
+            if weights is None:
+                weights = torch.cat((split.wa, layer.source_weight_linear.weight,
+                                     layer.target_weight_linear.weight))
         for rows in stream._tiles(len(source), size):
+            if getattr(ctx, 'stats', None) is not None:
+                split.stats = ctx.stats[rows]
             s, t, dn = source[rows], target[rows], dnext[rows].contiguous()
             if ctx.variant in _GATED:
                 split.attention(None if saved is not None else angles[rows], s, t, sa[rows], ta[rows], so, to,
@@ -198,10 +205,12 @@ class _CudaRefinement(torch.autograd.Function):
         kernel = _extension()
         out = torch.zeros_like(bonds)
         next_angles = torch.empty_like(angles) if keep else None
-        split = _split(variant, layer, bonds, atoms)
+        split = _split(variant, layer, bonds, atoms, ctx=ctx)
         width = 6 if keep and variant in _SPEED else 5
         saved = angles.new_empty((len(angles), width * angles.size(1))) if variant in _CACHED else None
         for rows in stream._tiles(len(angles), size):
+            if getattr(ctx, 'stats', None) is not None:
+                split.stats = ctx.stats[rows]
             a, c, s, t = angles[rows], centers[rows], source[rows], target[rows]
             if split is None:
                 x = stream._message_input(a, bonds, s, t, atoms.index_select(0, c))
@@ -236,13 +245,15 @@ class _CudaRefinement(torch.autograd.Function):
         layer, size, opts = ctx.params
         atoms, bonds, angles, env, centers, source, target, *buffers = ctx.saved_tensors
         saved = buffers[0] if buffers else None
-        split = _split(ctx.variant, layer, bonds, atoms, reverse=True)
+        split = _split(ctx.variant, layer, bonds, atoms, reverse=True, ctx=ctx)
         if split is None:
             db, dh = torch.zeros_like(bonds), torch.zeros_like(atoms)
         de = torch.zeros_like(env)
         da = bonds.new_empty((len(source), bonds.size(1)))
         dout = dout.contiguous()
         for rows in stream._tiles(len(source), size):
+            if getattr(ctx, 'stats', None) is not None:
+                split.stats = ctx.stats[rows]
             c, s, t = centers[rows], source[rows], target[rows]
             dn = dnext[rows].contiguous() if dnext is not None else None
             if split is None:

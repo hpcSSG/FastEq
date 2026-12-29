@@ -2,9 +2,93 @@
 
 Standalone FP32 inference for energy, forces and stress (EFS) with frozen MatRIS 4M weights. The low-memory `optimized` path recomputes activations during backward. For repeated inference on large batches, the variants below keep more activations and reuse the fused CUTLASS projections. All retain both directions of attention probabilities.
 
+## Frozen weights and cached derivatives
+
+For repeated 768- and 1,500-atom EFS inference on the H100 setup in this section, use the two switches below. For the 12- and 96-atom batches, upstream fast remained quicker.
+
+```python
+from compile_fusion import enable_compiled_fusion
+enable_compiled_fusion(model, tile_size=393216, variant="scatter_grad",
+                       compact=True, fold=True, prepack=True, derivative_cache=True)
+```
+
+All cache switches default to false and require compiled `scatter_grad`. Use one frozen model per concurrent worker.
+
+* `prepack` builds the gated MLP matrices and the joint attention backward projection once per layer. The packs take about 5.52 MiB of persistent FP32 storage per model. A parameter replacement, version change, device, dtype or stream change triggers repacking. Use normal PyTorch updates between calls and avoid writes through `.data`.
+* `derivative_cache` stores the first gated MLP SiLU derivative in the original preactivation allocation. A matching CUTLASS backward kernel multiplies by this derivative. Both attention probabilities remain available. The separate refinement FFN keeps its preactivation.
+* `norm_cache` stores two means and two reciprocal standard deviations per angle per layer operation. This added about 48 MiB at 1,500 atoms and gave no consistent benefit on the large batches.
+
+**Median wall time in ms** for full FP32 EFS with prebuilt Si/Cu graphs. All FastEq columns include compaction and folding. Each variant had 4 warmups and 30 interleaved timed calls per size. All 840 timed calls passed the numerical checks. Both large batches beat the compact + fold baseline in all 30 paired rounds with prepacking and SiLU derivative caching enabled.
+
+| Atoms | fast | compact + fold | + pack | + SiLU | + norm | + pack and SiLU | + all three |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 12 | **21.66** | 27.16 | 26.40 | 27.42 | 27.81 | 26.04 | 25.83 |
+| 96 | **18.83** | 23.73 | 22.38 | 23.97 | 23.87 | 22.37 | 22.18 |
+| 768 | 57.10 | 48.61 | 48.29 | 48.19 | 48.83 | **47.67** | 47.72 |
+| 1,500 | 101.13 | 86.04 | 85.90 | 85.17 | 86.45 | **84.67** | 84.69 |
+
+See [large results](results/cache_full.csv), [small results](results/cache_small.csv) and raw samples for [large](results/cache_full.json) and [small](results/cache_small.json) batches. At 1,500 atoms, the recommended combination reduced latency by 1.59% versus compact + fold and 16.27% versus fast. Its incremental peak was 13.73 GiB above resident allocations including prepacked weights. The first call took 17.04 s after dispatcher setup.
+
+This comparison used H100 80 GB, Python 3.10.18, PyTorch 2.7.0+cu128, Triton 3.3 and CUDA 12.8 with TF32 off. The earlier PyTorch 2.11 installation became unavailable. Compare within each run. For 2.7 only, in a private copy of the pinned MatRIS source, skip the three unsupported assignments in `matris/model/compile.py` for `inductor_config.eager_numerics.division_rounding`, `inductor_config.triton.mix_order_reduction` and `inductor_config.quiesce_async_compile_pool`. All variants including upstream fast used this same copy. Use the setup below, then run each group on an idle GPU.
+
+```bash
+python check_line_maps.py
+python cutlass_mlp.py
+for group in full small; do
+  sizes="5 4"
+  if [ "$group" = small ]; then sizes="1 2"; fi
+  python bench_compile.py --checkpoint "$MATRIS_CKPT" --tile 393216 --sizes $sizes \
+    --warmup 4 --repeat 30 --phase-repeat 6 --variants compact_fold_compile \
+    prepack_compile derivative_compile norm_compile prepack_derivative_compile \
+    prepack_derivative_norm_compile --output "$run/cache_$group.json"
+done
+```
+
+## Eliminating redundant work
+
+For repeated 768- and 1,500-atom EFS calls, use the following configuration after the CUTLASS setup below. These optional flags apply to compiled inference. They leave both attention probability tensors intact. All are off by default.
+
+```python
+from compile_fusion import enable_compiled_fusion
+enable_compiled_fusion(model, tile_size=393216, variant="scatter_grad", compact=True, fold=True)
+```
+
+The [second H100 FP32 run](results/embedding_fold.csv) compared folding with the other reductions on the same Si/Cu graphs. Each variant had four warmups and 30 interleaved timed calls per size. All 360 calls passed the EFS checks. Compare variants within a run. First calls include compilation and are excluded from the steady-state medians below. The recommended configuration took 26.84 s on its first 1,500-atom call.
+
+| Atoms | fast (ms) | scatter_grad (ms) | compact + unique (ms) | fold (ms) | compact + fold (ms) | all three (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 768 | 56.89 | 50.83 | 49.29 | 49.33 | **48.63** | 48.88 |
+| 1,500 | 99.38 | 87.74 | 84.61 | 85.51 | **83.63** | 83.82 |
+
+At 1,500 atoms, compaction plus folding reduced latency by 4.68% versus scatter_grad and 15.85% versus upstream. Incremental peak allocation was 13.52 GiB. Adding unique angles brought it to 13.43 GiB with a small latency increase. [Raw measurements](results/embedding_fold.json) include phase samples, errors and per-call timings.
+
+* `compact=True` projects only bonds appearing in either role of the line graph. It removes empty softmax groups, preserves row order and scatters zero-filled reductions back before the original bond updates. The atom graph retains every bond.
+* `unique=True` embeds each unordered pair of directed vector IDs once, then restores directed rows before attention. Autograd accumulates both directions into the same initial embedding and uses the saved forward intermediates. This path allocates the unique embedding for the whole batch.
+* `fold=True` composes adjacent bias-free linear maps before applying them to the Fourier basis and radial features. It evaluates the initial bond transform once per undirected bond, assuming the standard MatRIS pair of opposite directed edges. With compaction it also restricts the three-body radial basis to active bonds. The changed FP32 evaluation order can affect rounding.
+
+The [first H100 FP32 comparison](results/line_reductions.csv) used 4 warmups and 24 interleaved EFS calls per size and variant. Timings include rebuilding the maps from prebuilt graphs on every call. Data-dependent index discovery runs outside the compiled core and can synchronize CUDA. The two sizes share a compiled model. Every timed call passed the EFS checks.
+
+| Atoms | fast (ms) | scatter_grad (ms) | compact (ms) | unique (ms) | compact + unique (ms) |
+|---|---:|---:|---:|---:|---:|
+| 768 | 55.38 | 48.62 | 47.80 | 47.83 | 47.04 |
+| 1,500 | 99.19 | 87.50 | 85.63 | 86.22 | 84.34 |
+
+Run [map and gradient checks](check_line_maps.py) on CPU and reproduce the [raw timings](results/line_reductions.json) on CUDA with the setup below.
+
+```bash
+python check_line_maps.py
+python bench_compile.py --checkpoint "$MATRIS_CKPT" --tile 393216 --sizes 5 4 \
+  --warmup 4 --repeat 24 --phase-repeat 6 --variants scatter_grad_compile \
+  compact_compile unique_compile combined_compile --output "$run/line_reductions.json"
+python bench_compile.py --checkpoint "$MATRIS_CKPT" --tile 393216 --sizes 5 4 \
+  --warmup 4 --repeat 30 --phase-repeat 7 --variants scatter_grad_compile \
+  combined_compile fold_compile compact_fold_compile combined_fold_compile \
+  --output "$run/embedding_fold.json"
+```
+
 ## Performance with cached activations
 
-Use upstream `fast` for the 12- and 96-atom batches tested here. For 768 or 1,500 atoms, the lowest measured latency was [compiled scatter_grad](results/speed_final.csv). After setup, replace the eager installation in the usage example with the following lines. Keep the frozen model installed across calls.
+Use upstream `fast` for the 12- and 96-atom batches tested here. The larger batches above use [compiled scatter_grad](results/speed_final.csv) as their baseline. After setup, replace the eager installation in the usage example with the following lines. Keep the frozen model installed across calls.
 
 ```python
 from compile_fusion import enable_compiled_fusion

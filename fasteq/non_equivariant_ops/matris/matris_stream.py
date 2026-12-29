@@ -196,9 +196,30 @@ class _Refinement(torch.autograd.Function):
         return None, None, None, None, dh, db, da, de, None, None, None
 
 
+def _bond_embedding(edge, graph, active):
+    # MatRIS creates two directed copies of each bond, then averages their
+    # identical pointwise transforms. Evaluate that transform just once.
+    r = graph['edge_lengths'].index_select(0, graph['undirected2directed'])
+    pair = edge.pairwise_rbf_expansion(r, fast=True)
+    radial = edge.threebody_rbf_expansion(
+        r if active is None else r.index_select(0, active), fast=True)
+    weight = edge.edge_linear2.weight @ edge.edge_linear1.weight
+    bonds = edge.swish_layer(edge.edge_init_norm(nn.functional.linear(pair, weight)))
+    return bonds, pair, radial
+
+
+def _angle_embedding(module, vectors, indices):
+    left = vectors.index_select(0, indices['target_DE_index'])
+    right = vectors.index_select(0, indices['source_DE_index'])
+    cosine = (left * right).sum(1)
+    basis = module.expansion(torch.acos(cosine * (1 - 1e-6)))
+    weight = module.swish_layer.linear.weight @ module.angle_embedding.weight
+    return module.swish_layer.act(nn.functional.linear(basis, weight))
+
+
 def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
                  training=False, activation_checkpoint=False, operators=None,
-                 compiled_ops=None):
+                 compiled_ops=None, fold=False):
     if training or model.training or activation_checkpoint:
         raise ValueError('Streamed MatRIS needs eval mode and activation_checkpoint=False')
     opts = dict(fast=fast, training=False, tf32=tf32)
@@ -207,13 +228,29 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
     attention, refinement = ((_Attention.apply, _Refinement.apply)
                              if operators is None else operators)
     h = model.atom_embedding(batch_graph['atomic_numbers'] - 1)
-    bonds, weights = model.edge_embedding(graphs=batch_graph, fast=fast)
     vectors = batch_graph['unit_edge_vectors']
-    if compiled_ops is None:
+    active = line.get('active')
+    if fold:
+        bonds, pair, radial = _bond_embedding(model.edge_embedding, batch_graph, active)
+    else:
+        bonds, weights = model.edge_embedding(graphs=batch_graph, fast=fast)
+        pair, radial = weights['atom graph'], weights['line graph']
+        if active is not None:
+            radial = radial.index_select(0, active)
+    if fold:
+        angles = _angle_embedding(model.three_body_embedding, vectors, line.get('unique_pairs', line))
+    elif 'unique_pairs' in line:
+        # Native autograd saves the embedding intermediates for its VJP.
+        # Restore directed rows before any direction-dependent operation.
+        angles = model.three_body_embedding(
+            dict(unit_edge_vectors=vectors, line_graph_dict=line['unique_pairs']), fast=fast)
+    elif compiled_ops is None:
         angles = _Embed.apply(model.three_body_embedding, size, fast, vectors,
                               line['target_DE_index'], line['source_DE_index'])
     else:
         angles = compiled_ops(-1, vectors, line['target_DE_index'], line['source_DE_index'])[0]
+    if 'unique_pairs' in line:
+        angles = angles.index_select(0, line['angle_inverse'])
     atom_args = dict(graph=batch_graph['atom_graph_dict'],
                      directed2undirected=batch_graph['directed2undirected'], **opts)
     for i, block in enumerate(model.interaction_block):
@@ -222,7 +259,11 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
             so, to, angles = attention(attn, size, opts, bonds, angles, src, dst)
         else:
             sl, tl = line['softmax_layout']
-            so, to, angles = compiled_ops(2*i, bonds, angles, src, dst, *sl, *tl)
+            b = bonds if active is None else bonds.index_select(0, active)
+            so, to, angles = compiled_ops(2*i, b, angles, src, dst, *sl, *tl)
+            if active is not None:
+                so = torch.zeros_like(bonds).index_copy_(0, active, so)
+                to = torch.zeros_like(bonds).index_copy_(0, active, to)
         fused = torch.cat((bonds, to, so), dim=1)
         bonds = scale_res(_mlp(attn.node_nonlinear_update, fused, opts), bonds,
                           attn.node_res_weight, fast=fast)
@@ -231,19 +272,22 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
         # atoms before line refinement. Neither step can be moved inside a tile.
         h, bonds = block.attn_block_atom_graph(node_feat=h, edge_feat=bonds, **atom_args)
         refine = block.refine_block_line_graph
-        env = linear(weights['line graph'], refine.learnable_envelope.weight,
+        env = linear(radial, refine.learnable_envelope.weight,
                      refine.learnable_envelope.bias, **opts)
         keep = i + 1 < len(model.interaction_block)
         if compiled_ops is None:
             reduced, angles = refinement(refine, size, opts, keep, h, bonds, angles, env,
                                          line['atom_list'], src, dst)
         else:
-            result = compiled_ops(2*i+1, h, bonds, angles, env, line['atom_list'], src, dst)
+            b = bonds if active is None else bonds.index_select(0, active)
+            result = compiled_ops(2*i+1, h, b, angles, env, line['atom_list'], src, dst)
             reduced, angles = result[0], result[1] if keep else None
+            if active is not None:
+                reduced = torch.zeros_like(bonds).index_copy_(0, active, reduced)
         bonds = scale_res(refine.node_FFN(reduced, **opts), bonds,
                           refine.node_res_weight, fast=fast)
         h, bonds = block.refine_block_atom_graph(
-            node_feat=h, edge_feat=bonds, smooth_weight=weights['atom graph'], **atom_args)
+            node_feat=h, edge_feat=bonds, smooth_weight=pair, **atom_args)
     h = model.readout_norm(h)
     energy = model.energy_head(batch_graph=batch_graph, node_feat=h, fast=fast, training=False)
     return h, bonds, energy

@@ -20,7 +20,7 @@ class _State(SimpleNamespace):
         self.saved_tensors = values
 
 
-def _register(model, size, variant):
+def _register(model, size, variant, prepack, derivative, stats):
     # The operator namespace is scoped to this frozen model. A layer is
     # identified by its position in the unrolled network, never a data value.
     layers = tuple(layer for block in model.interaction_block
@@ -31,15 +31,28 @@ def _register(model, size, variant):
     options = dict(fast=True, tf32=False, training=False)
     # Inductor persists compiled graphs across processes. The order in which
     # instances are created cannot identify a cache layout or a final layer.
-    namespace = f'fasteq_matris_v2_{variant}_{len(layers)}_{next(_ids)}'
+    packs = [None] * len(layers)
+    if prepack:
+        from split_mlp import FrozenPack
+        packs = [FrozenPack(layer, bool(i % 2)) for i, layer in enumerate(layers)]
+    if derivative:
+        from cutlass_mlp import extension as mlp
+        from cutlass_grad import extension as grad
+        mlp(derivative=True)
+        grad(first=False, derivative=True)
+    flags = f'{int(prepack)}{int(derivative)}{int(stats)}'
+    namespace = f'fasteq_matris_v3_{variant}_{flags}_{len(layers)}_{next(_ids)}'
     lib = torch.library.Library(namespace, 'DEF')
     lib.define('run(int slot, Tensor[] inputs) -> Tensor[]')
     lib.define('vjp(int slot, Tensor[] saved, Tensor[] gradients) -> Tensor[]')
 
     def run(slot, inputs):
-        state = _State()
+        state = _State(pack=packs[slot], derivative=derivative)
         if slot == -1:
             return [stream._Embed.forward(state, embed, size, True, *inputs)]
+        if stats:
+            a = inputs[1 + slot % 2]
+            state.stats = a.new_empty((len(a), 4))
         if slot % 2 == 0:
             b, a, s, t, sp, si, tp, ti = inputs
             values = _CudaAttention.forward(state, variant, ((sp, si), (tp, ti)),
@@ -54,15 +67,19 @@ def _register(model, size, variant):
             result = [out] if slot == last else [out, angles]
         if cached:
             result.append(state.saved_tensors[-1])
+        if stats:
+            result.append(state.stats)
         return result
 
     def vjp(slot, saved, gradients):
-        state = _State(variant=variant)
+        state = _State(variant=variant, pack=packs[slot], derivative=derivative)
         if slot == -1:
             state.params = embed, size, True
             state.saved_tensors = tuple(saved)
             return [stream._Embed.backward(state, gradients[0])[3]]
         state.params = layers[slot], size, options
+        if stats:
+            state.stats = saved.pop()
         if cached:
             saved[1 if slot % 2 == 0 else 2] = None
         state.saved_tensors = tuple(saved)
@@ -87,6 +104,8 @@ def _register(model, size, variant):
             if variant in _SPEED:
                 width = 4 if slot % 2 == 0 else (5 if slot == last else 6)
             result.append(a.new_empty((a.size(0), width * a.size(1))))
+        if stats:
+            result.append(a.new_empty((a.size(0), 4)))
         return result
 
     def fake_vjp(slot, saved, gradients):
@@ -135,21 +154,63 @@ def _register(model, size, variant):
     return lib, Tiled.apply
 
 
-def enable_compiled_fusion(model, tile_size=65536, variant='optimized', *, backend='inductor'):
+def _prepare_line(batch, compact, unique):
+    # Data-dependent sizes stay outside Dynamo. Rebuild for every topology,
+    # sharing the maps across all interactions, never across unrelated frames.
+    line = batch['line_graph_dict'].copy()
+    if compact and line['source_index'].numel():
+        (sp, _), (tp, _) = line['softmax_layout']
+        used = (sp[1:] != sp[:-1]) | (tp[1:] != tp[:-1])
+        active = used.nonzero().flatten()
+        rank = used.cumsum(0, dtype=torch.int64) - 1
+        line['active'] = active
+        for role in ('source_index', 'target_index'):
+            line[role] = rank.index_select(0, line[role])
+        # Removing empty segments preserves both order permutations.
+        line['softmax_layout'] = tuple(
+            (torch.cat((p.index_select(0, active), p[-1:])), order)
+            for p, order in line['softmax_layout'])
+    if unique and line['source_index'].numel():
+        # Directed vector IDs distinguish periodic images. Do not assume
+        # adjacent reverse pairs, equal multiplicities or a particular order.
+        a, b = line['target_DE_index'], line['source_DE_index']
+        n = batch['unit_edge_vectors'].size(0)
+        key = torch.minimum(a, b).long() * n + torch.maximum(a, b)
+        pairs, line['angle_inverse'] = torch.unique(key, return_inverse=True)
+        line['unique_pairs'] = dict(target_DE_index=pairs // n, source_DE_index=pairs % n)
+    return dict(batch, line_graph_dict=line)
+
+
+def enable_compiled_fusion(model, tile_size=65536, variant='optimized', *, backend='inductor',
+                           compact=False, unique=False, fold=False, prepack=False,
+                           derivative_cache=False, norm_cache=False):
     """Compile forward_core. Call matris_stream.disable_streaming to restore it."""
+    if (prepack or derivative_cache or norm_cache) and variant != 'scatter_grad':
+        raise ValueError('Static packs and derivative caches require scatter_grad')
     if variant not in _SPLIT:
         raise ValueError(f'Unsupported compiled MatRIS variant {variant}')
+    if unique and model.three_body_embedding.three_body_expansion not in ('fourier', 'legendre'):
+        raise ValueError('Unique angles require a symmetric angular basis')
+    if fold:
+        edge, angle = model.edge_embedding, model.three_body_embedding
+        if (edge.smooth_attention or angle.three_body_expansion != 'fourier'
+                or any(layer.bias is not None for layer in (
+                    edge.edge_linear1, edge.edge_linear2, angle.angle_embedding, angle.swish_layer.linear))):
+            raise ValueError('Folding requires bias-free MatRIS Fourier and unsmoothed bond embeddings')
     enable_fusion(model, tile_size, variant)
-    lib, apply = _register(model, tile_size, variant)
+    lib, apply = _register(model, tile_size, variant, prepack, derivative_cache, norm_cache)
 
     def core(batch_graph, tf32=False, *, fast=False, training=False, activation_checkpoint=False):
         if tf32 or not fast or torch.is_autocast_enabled():
             raise ValueError('Compiled inference requires FP32 fast mode')
         return stream._stream_core(model, tile_size, batch_graph, tf32, fast=fast,
                                    training=training, activation_checkpoint=activation_checkpoint,
-                                   compiled_ops=apply)
+                                   compiled_ops=apply, fold=fold)
 
     compiled = torch.compile(core, backend=backend, fullgraph=True, dynamic=True)
     compiled._tile_library = lib
-    model._compiled_forward = compiled
+    def dispatch(batch_graph, *args, **kwargs):
+        return compiled(_prepare_line(batch_graph, compact, unique), *args, **kwargs)
+
+    model._compiled_forward = dispatch if compact or unique else compiled
     return model

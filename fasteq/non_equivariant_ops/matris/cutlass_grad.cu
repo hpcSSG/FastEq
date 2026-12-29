@@ -21,8 +21,12 @@ struct Dest {
     template<bool Refine>
     __device__ void store(int i, int c, float grad) const {
         float v = z[i*256+c];
+#ifdef FASTEQ_DERIVATIVE
+        float d = grad*v;
+#else
         float g = __fdividef(1.f,1.f+__expf(-v));
         float d = grad*g*(1.f+v*(1.f-g));
+#endif
         dz[i*(Refine ? 256 : 512)+c] = d;
         atomicAdd(db+dst[i]*512+c,d);
         atomicAdd(db+src[i]*512+256+c,d);

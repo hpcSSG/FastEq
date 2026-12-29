@@ -28,6 +28,13 @@ __device__ float4 plus4(float4 x, float4 y) {
     return {x.x+y.x, x.y+y.y, x.z+y.z, x.w+y.w};
 }
 __device__ float silu(float x) { return __fdividef(x, 1.f+__expf(-x)); }
+#ifdef FASTEQ_DERIVATIVE
+__device__ float silu_derivative(float x, float &d) {
+    float s = __fdividef(1.f, 1.f + __expf(-x));
+    d = s * (1.f + x * (1.f - s));
+    return x * s;
+}
+#endif
 
 template<bool Refine, bool Save>
 __global__ void mlp(int n, float *angles, float *weight, const float *bonds,
@@ -69,9 +76,17 @@ __global__ void mlp(int n, float *angles, float *weight, const float *bonds,
             v = plus4(v, read4(bonds+dst[r]*512+q));
             v = plus4(v, read4(bonds+src[r]*512+256+q));
             v = plus4(v, bias4);
+#ifdef FASTEQ_DERIVATIVE
+            float4 d;
+            float4 y = {silu_derivative(v.x,d.x), silu_derivative(v.y,d.y),
+                        silu_derivative(v.z,d.z), silu_derivative(v.w,d.w)};
+            if constexpr (Save) write4(pre+r*256+q, d);
+            write4(hidden+(branch*n+r)*128+c, y);
+#else
             if constexpr (Save) write4(pre+r*256+q, v);
             write4(hidden+(branch*n+r)*128+c,
                    {silu(v.x),silu(v.y),silu(v.z),silu(v.w)});
+#endif
         }
     }
 }

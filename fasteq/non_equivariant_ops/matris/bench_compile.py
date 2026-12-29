@@ -26,15 +26,29 @@ from matris_fusion import enable_fusion
 VARIANTS = ['fast', 'optimized', 'optimized_compile', 'cached', 'cached_compile']
 
 
+# All three switches are tested on top of compact_fold.
+CACHE_MODES = {
+    'prepack': (True, False, False),
+    'derivative': (False, True, False),
+    'norm': (False, False, True),
+    'prepack_derivative': (True, True, False),
+    'prepack_norm': (True, False, True),
+    'derivative_norm': (False, True, True),
+    'prepack_derivative_norm': (True, True, True),
+}
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', default='matris_4m_matpes_pbev2')
     parser.add_argument('--variants', nargs='+',
-                        choices=VARIANTS + ['gate', 'gate_compile', 'cutlass', 'cutlass_compile',
+                        choices=VARIANTS + [k + '_compile' for k in CACHE_MODES] + ['gate', 'gate_compile', 'cutlass', 'cutlass_compile',
                                             'epilogue', 'epilogue_compile',
                                             'epilogue_replay', 'epilogue_replay_compile',
                                             'tail', 'tail_compile', 'speed', 'speed_compile',
                                             'scatter_grad', 'scatter_grad_compile',
+                                            'compact_compile', 'unique_compile', 'combined_compile',
+                                            'fold_compile', 'compact_fold_compile', 'combined_fold_compile',
                                             'gate_grad', 'gate_grad_compile', 'first_grad', 'first_grad_compile'],
                         default=VARIANTS)
     parser.add_argument('--sizes', type=int, nargs='+', default=[1, 2, 4, 5])
@@ -98,7 +112,17 @@ def prepare(args, stack):
                 if prefix in ('gate', 'speed') and count.isdecimal():
                     tile = int(count)
                     variant = prefix
-                enable_compiled_fusion(model, tile_size=tile, variant=variant)
+                pack, deriv, norm = CACHE_MODES.get(variant, (False, False, False))
+                if variant in CACHE_MODES:
+                    variant = 'compact_fold'
+                base = variant.removesuffix('_fold')
+                compact = base in ('compact', 'combined')
+                unique = base in ('unique', 'combined')
+                fold = variant.endswith('fold')
+                enable_compiled_fusion(model, tile_size=tile,
+                                       variant='scatter_grad' if compact or unique or fold else variant,
+                                       compact=compact, unique=unique, fold=fold, prepack=pack,
+                                       derivative_cache=deriv, norm_cache=norm)
             else:
                 enable_fusion(model, tile_size=args.tile, variant=name)
         torch.cuda.synchronize()
