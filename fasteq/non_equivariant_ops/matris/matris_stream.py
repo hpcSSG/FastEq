@@ -219,7 +219,7 @@ def _angle_embedding(module, vectors, indices):
 
 def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
                  training=False, activation_checkpoint=False, operators=None,
-                 compiled_ops=None, fold=False):
+                 compiled_ops=None, fold=False, bond_plan=None):
     if training or model.training or activation_checkpoint:
         raise ValueError('Streamed MatRIS needs eval mode and activation_checkpoint=False')
     opts = dict(fast=fast, training=False, tf32=tf32)
@@ -227,7 +227,8 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
     src, dst = line['source_index'], line['target_index']
     attention, refinement = ((_Attention.apply, _Refinement.apply)
                              if operators is None else operators)
-    h = model.atom_embedding(batch_graph['atomic_numbers'] - 1)
+    h = (model.atom_embedding(batch_graph['atomic_numbers'] - 1) if bond_plan is None
+         else bond_plan.table.index_select(0, batch_graph['atom_graph_dict']['four'][4]))
     vectors = batch_graph['unit_edge_vectors']
     active = line.get('active')
     if fold:
@@ -270,7 +271,9 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
 
         # MatRIS needs all updated bonds before atom attention, and all updated
         # atoms before line refinement. Neither step can be moved inside a tile.
-        h, bonds = block.attn_block_atom_graph(node_feat=h, edge_feat=bonds, **atom_args)
+        atom_attn, atom_refine = ((block.attn_block_atom_graph, block.refine_block_atom_graph)
+                                  if bond_plan is None else bond_plan.layers[i])
+        h, bonds = atom_attn(node_feat=h, edge_feat=bonds, **atom_args)
         refine = block.refine_block_line_graph
         env = linear(radial, refine.learnable_envelope.weight,
                      refine.learnable_envelope.bias, **opts)
@@ -286,7 +289,7 @@ def _stream_core(model, size, batch_graph, tf32=False, *, fast=False,
                 reduced = torch.zeros_like(bonds).index_copy_(0, active, reduced)
         bonds = scale_res(refine.node_FFN(reduced, **opts), bonds,
                           refine.node_res_weight, fast=fast)
-        h, bonds = block.refine_block_atom_graph(
+        h, bonds = atom_refine(
             node_feat=h, edge_feat=bonds, smooth_weight=pair, **atom_args)
     h = model.readout_norm(h)
     energy = model.energy_head(batch_graph=batch_graph, node_feat=h, fast=fast, training=False)

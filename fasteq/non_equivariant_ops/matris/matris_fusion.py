@@ -292,17 +292,20 @@ class _CudaRefinement(torch.autograd.Function):
 
 
 def _core(model, size, variant, batch_graph, tf32=False, *, fast=False,
-          training=False, activation_checkpoint=False):
+          training=False, activation_checkpoint=False, bond_plan=None):
+    if bond_plan is not None:
+        batch_graph = bond_plan.prepare(model, batch_graph)
     line = batch_graph['line_graph_dict']
     if tf32 or not fast or 'softmax_layout' not in line or torch.is_autocast_enabled():
         raise ValueError('CUDA fusion requires mode="fast", FP32, no TF32 and no autocast')
     operators = (partial(_CudaAttention.apply, variant, line['softmax_layout']),
                  partial(_CudaRefinement.apply, variant))
     return stream._stream_core(model, size, batch_graph, tf32, fast=fast, training=training,
-                               activation_checkpoint=activation_checkpoint, operators=operators)
+                               activation_checkpoint=activation_checkpoint, operators=operators,
+                               bond_plan=bond_plan)
 
 
-def enable_fusion(model, tile_size=65536, variant='optimized'):
+def enable_fusion(model, tile_size=65536, variant='optimized', *, shared_bonds=False):
     """Install on one frozen CUDA model. Undo with matris_stream.disable_streaming."""
     if variant not in ('fused', 'backward', 'both', *_SPLIT):
         raise ValueError(f'Unsupported variant {variant}')
@@ -332,7 +335,11 @@ def enable_fusion(model, tile_size=65536, variant='optimized'):
         from cutlass_angle import extension
         extension()
     _extension()
+    plan = None
+    if shared_bonds:
+        from shared_bonds import BondPlan
+        plan = BondPlan(model)
     stream.enable_streaming(model, tile_size)
-    model.forward_core = partial(_core, model, tile_size, variant)
+    model.forward_core = partial(_core, model, tile_size, variant, bond_plan=plan)
     model._compiled_forward = model.forward_core
     return model

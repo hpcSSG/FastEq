@@ -2,6 +2,32 @@
 
 Standalone FP32 inference for energy, forces and stress (EFS) with frozen MatRIS 4M weights. The low-memory `optimized` path recomputes activations during backward. For repeated inference on large batches, the variants below keep more activations and reuse the fused CUTLASS projections. All retain both directions of attention probabilities.
 
+## Shared atom-bond projections
+
+Enable `shared_bonds=True` to share the atom graph projections across the two directions of each periodic bond. It is opt-in and works alongside the tiled three-body operators. For the frozen, short-range MatRIS 4M MatPES PBEv2 checkpoint (bd6307b), use FP32 with TF32 and autocast disabled.
+
+```python
+import torch
+from compile_fusion import enable_compiled_fusion
+from matris_stream import disable_streaming
+
+torch.backends.cuda.matmul.allow_tf32 = False
+model.eval().requires_grad_(False)
+enable_compiled_fusion(
+    model, tile_size=393216, variant="scatter_grad", compact=True,
+    fold=True, prepack=True, derivative_cache=True, shared_bonds=True,
+)
+prediction = model(graphs, task="efs", mode="fast", tf32=False,
+                   activation_checkpoint=False)
+disable_streaming(model)
+```
+
+For eager fusion pass the same flag to `matris_fusion.enable_fusion`. The compiled dispatcher is `model._compiled_forward`. Calling `model.forward_core` directly bypasses the compiled settings. The original interaction blocks and state dictionary remain intact. Installation requires an FP32 CUDA model and nvcc. Run `python check_shared_bonds.py` with `MATRIS_CHECKPOINT` and `CUTLASS_INCLUDE_DIR` set to verify projections, gradients, both dispatchers, weight updates and restoration.
+
+All four atom-attention and atom-refinement blocks evaluate one edge projection per undirected bond and two endpoint projections per atom. Per-element terms in the initial atom attention are folded once. All later features are computed at the current coordinates. The energy derivative combines reverse-edge contributions and reduces endpoint gradients using the graph CSR. The envelope projection is shared by each direction in atom refinement. Floating-point accumulation order differs from the baseline.
+
+Use only paired graphs from the standard MatRIS converter. Every undirected ID must have exactly two opposite directed rows and a valid representative, including periodic self-images. Maps are rebuilt for each graph. The CUDA kernels trust those indices. Use one frozen model per worker, avoid writes through `.data`, and use normal versioned parameter updates. This path supports energy, forces and stress, with no training or higher derivatives.
+
 ## Frozen weights and cached derivatives
 
 For repeated 768- and 1,500-atom EFS inference on the H100 setup in this section, use the two switches below. For the 12- and 96-atom batches, upstream fast remained quicker.

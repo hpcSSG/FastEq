@@ -183,7 +183,7 @@ def _prepare_line(batch, compact, unique):
 
 def enable_compiled_fusion(model, tile_size=65536, variant='optimized', *, backend='inductor',
                            compact=False, unique=False, fold=False, prepack=False,
-                           derivative_cache=False, norm_cache=False):
+                           derivative_cache=False, norm_cache=False, shared_bonds=False):
     """Compile forward_core. Call matris_stream.disable_streaming to restore it."""
     if (prepack or derivative_cache or norm_cache) and variant != 'scatter_grad':
         raise ValueError('Static packs and derivative caches require scatter_grad')
@@ -197,6 +197,10 @@ def enable_compiled_fusion(model, tile_size=65536, variant='optimized', *, backe
                 or any(layer.bias is not None for layer in (
                     edge.edge_linear1, edge.edge_linear2, angle.angle_embedding, angle.swish_layer.linear))):
             raise ValueError('Folding requires bias-free MatRIS Fourier and unsmoothed bond embeddings')
+    bond_plan = None
+    if shared_bonds:
+        from shared_bonds import BondPlan
+        bond_plan = BondPlan(model)
     enable_fusion(model, tile_size, variant)
     lib, apply = _register(model, tile_size, variant, prepack, derivative_cache, norm_cache)
 
@@ -205,12 +209,14 @@ def enable_compiled_fusion(model, tile_size=65536, variant='optimized', *, backe
             raise ValueError('Compiled inference requires FP32 fast mode')
         return stream._stream_core(model, tile_size, batch_graph, tf32, fast=fast,
                                    training=training, activation_checkpoint=activation_checkpoint,
-                                   compiled_ops=apply, fold=fold)
+                                   compiled_ops=apply, fold=fold, bond_plan=bond_plan)
 
     compiled = torch.compile(core, backend=backend, fullgraph=True, dynamic=True)
     compiled._tile_library = lib
     def dispatch(batch_graph, *args, **kwargs):
+        if bond_plan is not None:
+            batch_graph = bond_plan.prepare(model, batch_graph)
         return compiled(_prepare_line(batch_graph, compact, unique), *args, **kwargs)
 
-    model._compiled_forward = dispatch if compact or unique else compiled
+    model._compiled_forward = dispatch if compact or unique or shared_bonds else compiled
     return model
